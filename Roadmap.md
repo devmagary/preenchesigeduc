@@ -117,6 +117,20 @@ As sugestões são organizadas sob a ótica de engenharia sênior, equilibrando 
   - Garantir que a listagem do Edge Add-ons (e demais lojas) reconheça automaticamente **Português (Brasil)** para o público brasileiro.
 - **Impacto técnico / Riscos:** Alteração simples em `scripts/build.mjs`, mantendo tamanho do pacote dentro do SLA (`< 1536 KB`).
 
+### 8. Auditoria em Lote de Pendências de Notas e FV (`Portal do Docente`)
+- **Prioridade:** P1 — Alta
+- **Dificuldade:** Alta
+- **Contexto:** Ao fechar uma unidade em várias turmas, o docente precisa conferir manualmente turma por turma se ficou algum aluno sem nota lançada e sem registro correspondente em **Verificar Avaliações não realizadas (FV)**, o que gera risco de pendências esquecidas no fechamento do diário.
+- **Comportamento esperado:**
+  - **Escopo:** Funcionar em lote a partir do **Portal do Docente** (`portal_docente`), reaproveitando o checklist de turmas e o seletor de unidade já existente (`Ativa / mais recente`, `1ª`, `2ª`, `3ª` ou `Todas as unidades`).
+  - **Critério de cruzamento (Notas × FV):** Para cada turma e unidade selecionada, coletar os dados de `Lançar Resultados` (Notas) e `Verificar Avaliações não realizadas` (FV) e cruzar aluno × atividade por correspondência estritamente exata (`normalizeName()`):
+    - Apontar como **pendência real** toda célula de atividade editável que estiver **sem nota lançada E sem marcação de FV**.
+    - Separar no relatório as contagens de: (a) pendências reais (sem nota e sem FV), (b) células em branco em Notas e (c) checkboxes de FV não marcados, evitando falsos positivos quando o aluno já está registrado como FV.
+  - **Entrega do resultado:**
+    - Exibir ao final da varredura um **resumo interativo no painel** da extensão listando cada turma com status visual (ex.: OK vs. `N pendências`), expandível para inspecionar os alunos e atividades pendentes por unidade.
+    - Oferecer botão para **exportar o relatório de pendências** em `.xlsx` e `.csv` (processamento 100% local).
+- **Impacto técnico / Riscos:** Evolução da máquina de estados multi-página em `src/sigeduc/batch-extract.ts` (persistida em `sessionStorage`) para encadear visitas a `Lançar Resultados` e `Verificar Avaliações não realizadas` respeitando `javax.faces.ViewState`, `DOUBLE_CHECK_TOKEN`, o roteador `buscaPadrao/busca.jsf` e tratamento de sessão expirada; nova lógica pura de cruzamento em `src/core/` com testes unitários, extensão do `src/sigeduc/scraper.ts`, nova UI no Shadow DOM (`src/ui/panel.ts`) e cobertura E2E no `mock-server.mjs`.
+
 ## P2 — Média Prioridade
 
 ### 1. Opção de Aumento do Tamanho do Texto (Acessibilidade) — `[Concluído]`
