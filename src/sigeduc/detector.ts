@@ -2,6 +2,7 @@ export type SigeducScreenType =
   | 'login'
   | 'menu_principal'
   | 'portal_docente'
+  | 'busca_turma'
   | 'lancar_notas'
   | 'avaliacoes_nao_realizadas'
   | 'lancar_frequencia'
@@ -109,6 +110,20 @@ export function detectSigeducScreen(doc: Document, urlStr: string): ScreenDetect
     };
   }
 
+  // Consulta de Turma via DOM explícito (trata forward JSF vindo de docente.jsf onde a URL não muda)
+  if (
+    doc.querySelector('form#formAjustesTurma') ||
+    doc.querySelector('form[action*="buscaPadrao/busca.jsf"]:not([id^="menu:"])')
+  ) {
+    return {
+      screen: 'busca_turma',
+      label: 'Consulta de Turma (Roteador)',
+      badge: 'Turmas',
+      sessionExpired: false,
+      url,
+    };
+  }
+
   // Portal Docente
   if (
     doc.querySelector('table[id$="turmasProfessorTable"]') ||
@@ -119,6 +134,17 @@ export function detectSigeducScreen(doc: Document, urlStr: string): ScreenDetect
     return {
       screen: 'portal_docente',
       label: 'Portal Docente (Minhas Turmas)',
+      badge: 'Turmas',
+      sessionExpired: false,
+      url,
+    };
+  }
+
+  // Fallback por URL para buscaPadrao/busca.jsf
+  if (url.includes('buscaPadrao/busca.jsf')) {
+    return {
+      screen: 'busca_turma',
+      label: 'Consulta de Turma (Roteador)',
       badge: 'Turmas',
       sessionExpired: false,
       url,

@@ -107,6 +107,7 @@ export interface ScrapedAlunoNaoRealizada {
   nome: string;
   checkboxIds: Record<string, string>; // idAvaliacao -> DOM checkbox id
   checkedMap: Record<string, boolean>;
+  disabledMap?: Record<string, boolean>;
 }
 
 export interface ScrapedNaoRealizadasScreen {
@@ -618,11 +619,12 @@ export function pickUnitFromScrapedList(
   return activeUnit;
 }
 
-export function scrapeAvaliacoesNaoRealizadas(doc: Document): ScrapedNaoRealizadasScreen {
-  const metaTable = findTableByCaption(doc, 'Verificar Avaliações não realizadas');
-  const meta = parseTableKeyValues(metaTable);
-  const { activeLabel, allLabels, panel } = getActiveTabPanel(doc);
-
+function scrapeNaoRealizadasPanel(
+  panel: Element | null,
+  unitLabel: string,
+  allLabels: string[],
+  meta: Record<string, string>
+): ScrapedNaoRealizadasScreen {
   const atividades: ScrapedAtividadeNota[] = [];
   const alunos: ScrapedAlunoNaoRealizada[] = [];
 
@@ -635,13 +637,18 @@ export function scrapeAvaliacoesNaoRealizadas(doc: Document): ScrapedNaoRealizad
       // Descobrir os IDs únicos de avaliação presentes nas colunas de checkbox
       const dataRows = Array.from(table.querySelectorAll('tbody tr'));
       const colIds = new Map<number, string>();
+      const colHasEnabled = new Map<number, boolean>();
+      const colHasCheckbox = new Map<number, boolean>();
 
       for (const row of dataRows) {
         const tds = Array.from(row.querySelectorAll('td'));
         tds.slice(1).forEach((td, idx) => {
-          if (colIds.has(idx)) return;
           const cb = td.querySelector('input[type="checkbox"][id*=":av__"]') as HTMLInputElement | null;
-          const m = cb?.id.match(/:av__(\d+)/);
+          if (!cb) return;
+          colHasCheckbox.set(idx, true);
+          if (!cb.disabled) colHasEnabled.set(idx, true);
+          if (colIds.has(idx)) return;
+          const m = cb.id.match(/:av__(\d+)/);
           if (m?.[1]) colIds.set(idx, m[1]);
         });
       }
@@ -659,7 +666,7 @@ export function scrapeAvaliacoesNaoRealizadas(doc: Document): ScrapedNaoRealizad
           idAvaliacao: colIds.get(idx) ?? `av_${idx}`,
           nome: nomeLimpo || `Atividade ${idx + 1}`,
           valorMax,
-          disabled: false,
+          disabled: Boolean(colHasCheckbox.get(idx)) && !colHasEnabled.get(idx),
           colIndex: idx,
         });
       });
@@ -672,12 +679,14 @@ export function scrapeAvaliacoesNaoRealizadas(doc: Document): ScrapedNaoRealizad
 
         const checkboxIds: Record<string, string> = {};
         const checkedMap: Record<string, boolean> = {};
+        const disabledMap: Record<string, boolean> = {};
         const cbs = Array.from(row.querySelectorAll('input[type="checkbox"][id*=":av__"]')) as HTMLInputElement[];
         for (const cb of cbs) {
           const m = cb.id.match(/:av__(\d+)/);
           if (!m?.[1]) continue;
           checkboxIds[m[1]] = cb.id;
           checkedMap[m[1]] = cb.checked;
+          disabledMap[m[1]] = cb.disabled;
         }
 
         alunos.push({
@@ -685,6 +694,7 @@ export function scrapeAvaliacoesNaoRealizadas(doc: Document): ScrapedNaoRealizad
           nome,
           checkboxIds,
           checkedMap,
+          disabledMap,
         });
       });
     }
@@ -695,11 +705,39 @@ export function scrapeAvaliacoesNaoRealizadas(doc: Document): ScrapedNaoRealizad
     escola: meta['Escola'] ?? '',
     turma: meta['Turma'] ?? '',
     componente: meta['Componente'] ?? '',
-    unidadeAtiva: activeLabel,
+    unidadeAtiva: unitLabel,
     unidadesDisponiveis: allLabels,
     atividades,
     alunos,
   };
+}
+
+export function scrapeAvaliacoesNaoRealizadas(doc: Document): ScrapedNaoRealizadasScreen {
+  const metaTable = findTableByCaption(doc, 'Verificar Avaliações não realizadas');
+  const meta = parseTableKeyValues(metaTable);
+  const { activeLabel, allLabels, panel } = getActiveTabPanel(doc);
+  return scrapeNaoRealizadasPanel(panel, activeLabel, allLabels, meta);
+}
+
+export function scrapeAvaliacoesNaoRealizadasAllUnits(doc: Document): ScrapedNaoRealizadasScreen[] {
+  const metaTable = findTableByCaption(doc, 'Verificar Avaliações não realizadas');
+  const meta = parseTableKeyValues(metaTable);
+  const navItems = Array.from(doc.querySelectorAll('#formulario\\:tabViewId .ui-tabs-nav li'));
+  const allLabels = navItems.map((li) => textOf(li)).filter(Boolean);
+  const panels = Array.from(doc.querySelectorAll('#formulario\\:tabViewId .ui-tabs-panel'));
+
+  const unitScreens: ScrapedNaoRealizadasScreen[] = [];
+  for (const li of navItems) {
+    const label = textOf(li);
+    if (!label) continue;
+    const href = li.querySelector('a')?.getAttribute('href') ?? '';
+    const targetId = href.startsWith('#') ? href.slice(1) : '';
+    const panel = targetId ? panels.find((p) => p.id === targetId) ?? null : null;
+    if (!panel) continue;
+    unitScreens.push(scrapeNaoRealizadasPanel(panel, label, allLabels, meta));
+  }
+
+  return unitScreens.length > 0 ? unitScreens : [scrapeAvaliacoesNaoRealizadas(doc)];
 }
 
 export function scrapeLancarFrequencia(doc: Document): ScrapedFrequenciaScreen {

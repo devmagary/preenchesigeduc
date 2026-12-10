@@ -924,6 +924,165 @@ async function runTests() {
       document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-batch-reset').click();
     });
 
+    // 3F. P1 #8: Auditoria em Lote de Pendências Notas × FV (Portal Docente -> Notas -> JSCookMenu -> busca.jsf -> FV)
+    console.log('[E2E] 3F. Testando P1 #8 (Auditoria em Lote de Pendências Notas × FV)...');
+    await page.goto(`${srv.baseUrl}/sigeduc/portais/docente/docente.jsf`);
+    await openPanel(page);
+    await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      sr.getElementById('ps-portal-mode-audit').click();
+    });
+    await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const medioSel = sr.getElementById('ps-audit-unit-medio');
+      const tecSel = sr.getElementById('ps-audit-unit-tecnico');
+      medioSel.value = '1'; // 1ª Unidade (fechada/disabled -> 0 pendências, OK)
+      medioSel.dispatchEvent(new Event('change', { bubbles: true }));
+      tecSel.value = 'all'; // Todas as unidades (1ª Un: 15 em branco cobertas por FV = 0 pend.; 2ª Un: 10 em branco, 6 cobertas por FV, 4 pendências reais)
+      tecSel.dispatchEvent(new Event('change', { bubbles: true }));
+      sr.getElementById('ps-audit-start').click();
+    });
+
+    await page.waitForFunction(() => {
+      const sr = document.getElementById('preenche-sigeduc-host')?.shadowRoot;
+      const raw = window.sessionStorage.getItem('preenche_sigeduc_batch_audit_v1');
+      if (!sr || !raw) return false;
+      try {
+        const st = JSON.parse(raw);
+        return Boolean(sr.getElementById('ps-audit-summary')) && st.phase === 'completed';
+      } catch {
+        return false;
+      }
+    }, null, { timeout: 45000 });
+
+    const auditDom = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const kpi = (k) => Number(sr.querySelector(`.ps-audit-kpi[data-audit-kpi="${k}"] strong`)?.textContent ?? -1);
+      const turmaCards = Array.from(sr.querySelectorAll('.ps-audit-turma')).map((det) => ({
+        title: det.querySelector('.ps-audit-turma-title strong')?.textContent?.trim() ?? '',
+        pill: det.querySelector('summary .ps-pill')?.textContent?.trim() ?? '',
+        open: det.hasAttribute('open'),
+        text: det.textContent ?? '',
+      }));
+      return {
+        summaryText: sr.getElementById('ps-audit-summary')?.textContent?.trim() ?? '',
+        pendencias: kpi('pendencias'),
+        brancoNotas: kpi('branco_notas'),
+        cobertasFv: kpi('cobertas_fv'),
+        fvNaoMarcados: kpi('fv_nao_marcados'),
+        turmaCards,
+      };
+    });
+    assert.equal(auditDom.pendencias, 4, `Deve apontar exatamente 4 pendências reais (obtido: ${auditDom.pendencias})`);
+    assert.equal(auditDom.brancoNotas, 25, 'Deve totalizar 25 células em branco em Notas (15 na 1ª Un + 10 na 2ª Un do Técnico)');
+    assert.equal(auditDom.cobertasFv, 21, 'Deve totalizar 21 células em branco já cobertas por FV (15 + 6)');
+    assert.equal(auditDom.turmaCards.length, 2);
+    assert.equal(auditDom.turmaCards[0].title, 'TURMA-ANUAL-1A');
+    assert.equal(auditDom.turmaCards[0].pill, 'OK');
+    assert.equal(auditDom.turmaCards[1].title, 'TURMA-SEM-M1');
+    assert.equal(auditDom.turmaCards[1].pill, '4 pendência(s)');
+    assert.equal(auditDom.turmaCards[1].open, true);
+    assert.ok(auditDom.turmaCards[1].text.includes('DÉBORA ANTUNES LEITE'));
+    assert.ok(auditDom.turmaCards[1].text.includes('ENZO FIGUEIREDO SALLES'));
+    assert.ok(auditDom.turmaCards[1].text.includes('Projeto Final'));
+    assert.ok(auditDom.turmaCards[1].text.includes('Prova Semestral'));
+
+    const auditLayoutDesktop = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const body = sr.getElementById('ps-body');
+      const cards = Array.from(sr.querySelectorAll('.ps-audit-turma'));
+      const maxTitleClip = Math.max(
+        ...cards.map((c) => {
+          const cr = c.getBoundingClientRect();
+          const tr = c.querySelector('.ps-audit-turma-title')?.getBoundingClientRect();
+          return tr ? tr.bottom - cr.bottom : 0;
+        })
+      );
+      const pendingRowsCount = sr.querySelectorAll('.ps-audit-pending-wrap tbody tr').length;
+      const tableWrap = sr.querySelector('.ps-audit-pending-wrap');
+      const tableClipped = tableWrap ? tableWrap.scrollHeight > tableWrap.clientHeight + 2 : false;
+      return {
+        bodyOverflowX: body.scrollWidth > body.clientWidth + 1,
+        maxTitleClip,
+        pendingRowsCount,
+        tableClipped,
+      };
+    });
+    assert.equal(auditLayoutDesktop.bodyOverflowX, false, 'Resumo de auditoria no desktop não pode ter overflow horizontal');
+    assert.ok(auditLayoutDesktop.maxTitleClip <= 1, `Título dos cards de auditoria não pode sofrer clipping (clip=${auditLayoutDesktop.maxTitleClip})`);
+    assert.equal(auditLayoutDesktop.pendingRowsCount, 4, 'Todas as 4 linhas pendentes devem estar renderizadas na tabela');
+    assert.equal(auditLayoutDesktop.tableClipped, false, 'As 4 linhas pendentes devem caber sem clipping na tabela');
+
+    // Rolar suavemente no desktop para enquadrar as 4 pendências e os botões de exportação + Nova Auditoria
+    await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      sr.getElementById('ps-audit-reset')?.scrollIntoView({ block: 'end', behavior: 'instant' });
+    });
+    await page.screenshot({ path: path.join(evidenciasDir, 'auditoria_pendencias_desktop.png') });
+
+    const auditXlsxPath = path.join(evidenciasDir, 'auditoria_pendencias_notas_fv.xlsx');
+    await captureDownload(
+      page,
+      () => page.evaluate(() => document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-audit-dl-xlsx').click()),
+      auditXlsxPath
+    );
+    const auditWb = XLSX.read(fs.readFileSync(auditXlsxPath));
+    assert.deepEqual(auditWb.SheetNames, ['Resumo Pendências', 'Detalhamento']);
+    const auditResumoRows = XLSX.utils.sheet_to_json(auditWb.Sheets['Resumo Pendências'], { header: 1 });
+    const auditTotalRow = auditResumoRows.find((r) => r[0] === 'TOTAL GERAL');
+    assert.ok(auditTotalRow, 'Aba Resumo Pendências deve conter TOTAL GERAL');
+    assert.equal(auditTotalRow[6], 4);
+    assert.equal(auditTotalRow[7], 25);
+    assert.equal(auditTotalRow[8], 21);
+    const auditDetRows = XLSX.utils.sheet_to_json(auditWb.Sheets['Detalhamento'], { header: 1 });
+    assert.equal(auditDetRows.length, 5, 'Detalhamento deve conter cabeçalho + 4 linhas pendentes');
+    assert.ok(auditDetRows.some((r) => r[5] === 'DÉBORA ANTUNES LEITE' && r[6] === 'Projeto Final'));
+    assert.ok(auditDetRows.some((r) => r[5] === 'ENZO FIGUEIREDO SALLES' && r[6] === 'Prova Semestral'));
+
+    const auditCsvPath = path.join(evidenciasDir, 'auditoria_pendencias_notas_fv.csv');
+    await captureDownload(
+      page,
+      () => page.evaluate(() => document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-audit-dl-csv').click()),
+      auditCsvPath
+    );
+    const auditCsvText = fs.readFileSync(auditCsvPath, 'utf8');
+    assert.ok(auditCsvText.includes('DÉBORA ANTUNES LEITE'));
+    assert.ok(auditCsvText.includes('ENZO FIGUEIREDO SALLES'));
+    assert.ok(auditCsvText.includes('Sem Nota e Sem FV'));
+
+    // Capturar evidência mobile (390x844) do resumo de auditoria sem overflow horizontal nem barra externa
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(80);
+    await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      sr.getElementById('ps-body').scrollTop = 0;
+    });
+    const auditMobileLayout = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const body = sr.getElementById('ps-body');
+      const card = sr.getElementById('ps-audit-card');
+      const resetBtn = sr.getElementById('ps-audit-reset');
+      const resetRect = resetBtn?.getBoundingClientRect();
+      return {
+        bodyOverflowX: body.scrollWidth > body.clientWidth + 1,
+        hasOuterVScroll: window.innerWidth - document.documentElement.clientWidth > 0,
+        hasOuterHScroll: window.innerHeight - document.documentElement.clientHeight > 0,
+        cardVisible: Boolean(card),
+        resetVisibleBottom: resetRect ? resetRect.bottom <= window.innerHeight + 1 : false,
+      };
+    });
+    assert.equal(auditMobileLayout.cardVisible, true);
+    assert.equal(auditMobileLayout.bodyOverflowX, false, 'Resumo de auditoria no mobile não pode ter overflow horizontal');
+    assert.equal(auditMobileLayout.hasOuterVScroll, false, 'Não deve haver barra vertical externa no mobile');
+    assert.equal(auditMobileLayout.hasOuterHScroll, false, 'Não deve haver barra horizontal externa no mobile');
+    await page.screenshot({ path: path.join(evidenciasDir, 'auditoria_pendencias_mobile.png') });
+
+    // Limpar estado da auditoria e restaurar viewport desktop antes do próximo cenário
+    await page.evaluate(() => {
+      document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-audit-reset').click();
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+
     // 4. Mobile Android viewport (390x844) verificando responsividade e ausência de overflow horizontal
     console.log('[E2E] 4. Testando Viewport Mobile Android (390x844)...');
     await page.setViewportSize({ width: 390, height: 844 });

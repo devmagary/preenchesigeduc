@@ -5,6 +5,15 @@ import {
   APP_REPO_URL,
   getExtensionVersion,
 } from '../core/about';
+import {
+  auditTurmaNotasVsFv,
+  exportAuditToCsv,
+  exportAuditToXlsxBuffer,
+  selectAuditUnits,
+  summarizeAuditBatch,
+  type AuditTurmaResult,
+  type AuditUnitChoice,
+} from '../core/audit-pendencias';
 import { parseDateHeader } from '../core/attendance';
 import {
   computeCetepTurmaStats,
@@ -25,14 +34,26 @@ import {
   type ParsedWorkbook,
 } from '../core/spreadsheet';
 import {
+  clearBatchAuditState,
   clearBatchExtractState,
   collectMatriculasFromFrequencia,
+  findBuscaTurmaActionLink,
+  findBuscaTurmaSubmitButton,
   findPortalActionLink,
+  findPortalFvDirectLink,
+  loadBatchAuditState,
   loadBatchExtractState,
   navigateBackToPortal,
+  resolveAuditTurmaUnitChoice,
   resolveTurmaUnitChoice,
+  saveBatchAuditState,
   saveBatchExtractState,
+  scrapedFvToAuditSnapshot,
+  scrapedNotasToAuditSnapshot,
   scrapedNotasToCetepTurma,
+  triggerPortalFvMenu,
+  turmaToAuditMeta,
+  type BatchAuditState,
   type BatchExtractState,
   type BatchUnitChoice,
 } from '../sigeduc/batch-extract';
@@ -60,6 +81,7 @@ import {
   buildExportBundle,
   pickUnitFromScrapedList,
   scrapeAvaliacoesNaoRealizadas,
+  scrapeAvaliacoesNaoRealizadasAllUnits,
   scrapeGerenciarAvaliacoes,
   scrapeLancarFrequencia,
   scrapeLancarNotas,
@@ -169,7 +191,8 @@ export class PreenchePanelController {
   private lastFreqReport: AttendanceFillReport | null = null;
   private pendingNextDateResolver: ((action: 'continue' | 'cancel') => void) | null = null;
 
-  // Estado CETEP (P2.4) e Extração em Lote (P2.5)
+  // Estado CETEP (P2.4), Extração em Lote (P2.5) e Auditoria em Lote Notas × FV (P1 #8)
+  private portalBatchMode: 'cetep' | 'audit' = 'cetep';
   private cetepMode: 'multi_sheet' | 'single_sheet' = 'multi_sheet';
   private cetepMinGrade = 5.0;
   private cetepMinGradeTouched = false;
@@ -181,6 +204,12 @@ export class PreenchePanelController {
   private batchTurmasInitialized = false;
   private batchState: BatchExtractState | null = null;
   private batchTimer: number | null = null;
+
+  private auditUnitMedio: AuditUnitChoice = 'active';
+  private auditUnitTecnico: AuditUnitChoice = 'active';
+  private auditTurmaUnitOverrides: Record<string, AuditUnitChoice> = {};
+  private auditState: BatchAuditState | null = null;
+  private auditTimer: number | null = null;
 
   constructor(private doc: Document) {
     this.host = doc.createElement('div');
@@ -200,8 +229,28 @@ export class PreenchePanelController {
     this.syncDefaultTab();
     this.checkPendingNotRealizedOnLoad();
     this.checkBatchExtractOnLoad();
+    this.checkBatchAuditOnLoad();
+    this.syncPageScrollLock();
+    window.addEventListener('resize', () => this.syncPageScrollLock());
     this.render();
     (this.doc.body ?? this.doc.documentElement).appendChild(this.host);
+  }
+
+  private scrollLocked = false;
+
+  private syncPageScrollLock(): void {
+    const shouldLock = this.isOpen && window.innerWidth <= 640;
+    if (shouldLock && !this.scrollLocked) {
+      this.prevHtmlOverflow = this.doc.documentElement.style.overflow;
+      this.prevBodyOverflow = this.doc.body?.style.overflow ?? '';
+      this.doc.documentElement.style.overflow = 'hidden';
+      if (this.doc.body) this.doc.body.style.overflow = 'hidden';
+      this.scrollLocked = true;
+    } else if (!shouldLock && this.scrollLocked) {
+      this.doc.documentElement.style.overflow = this.prevHtmlOverflow;
+      if (this.doc.body) this.doc.body.style.overflow = this.prevBodyOverflow;
+      this.scrollLocked = false;
+    }
   }
 
   private loadDisplayPreferences(): void {
@@ -399,6 +448,229 @@ export class PreenchePanelController {
     }
   }
 
+  private checkBatchAuditOnLoad(): void {
+    const state = loadBatchAuditState();
+    if (!state) return;
+
+    this.auditState = state;
+    this.portalBatchMode = 'audit';
+    this.activeTab = 'extrair';
+    this.isOpen = true;
+
+    const isActive =
+      state.phase === 'going_notas' ||
+      state.phase === 'collecting_notas' ||
+      state.phase === 'going_fv_menu' ||
+      state.phase === 'selecting_fv_turma' ||
+      state.phase === 'collecting_fv';
+
+    if (this.detection.sessionExpired && isActive) {
+      state.phase = 'error';
+      state.errors.push(
+        'Sessão do SIGEduc expirada durante a auditoria em lote. Faça login novamente e exporte os resultados parciais se houver.'
+      );
+      saveBatchAuditState(state);
+      return;
+    }
+
+    this.refreshContext();
+
+    if (isActive) {
+      if (this.auditTimer !== null) window.clearTimeout(this.auditTimer);
+      this.auditTimer = window.setTimeout(() => {
+        void this.stepBatchAudit();
+      }, 180);
+    }
+  }
+
+  private advanceAuditNotasPhase(state: BatchAuditState): 'going_notas' | 'going_fv_menu' {
+    state.currentIndex += 1;
+    if (state.currentIndex >= state.queue.length) {
+      state.currentIndex = 0;
+      state.phase = 'going_fv_menu';
+      state.buscaSubmittedForIndex = -1;
+      saveBatchAuditState(state);
+      return 'going_fv_menu';
+    }
+    state.phase = 'going_notas';
+    saveBatchAuditState(state);
+    return 'going_notas';
+  }
+
+  private finalizeAuditTurmaWithoutFv(
+    state: BatchAuditState,
+    turma: ScrapedTurma,
+    warningMsg: string
+  ): 'next' | 'completed' {
+    const key = this.turmaSelectionKey(turma);
+    const meta = state.metaByKey[key] ?? turmaToAuditMeta(turma);
+    const notasSnaps = state.notasByKey[key] ?? [];
+    state.warnings.push(warningMsg);
+    state.results[state.currentIndex] = auditTurmaNotasVsFv(meta, notasSnaps, [], [warningMsg]);
+    delete state.notasByKey[key];
+    state.currentIndex += 1;
+    if (state.currentIndex >= state.queue.length) {
+      state.phase = 'completed';
+      saveBatchAuditState(state);
+      return 'completed';
+    }
+    state.buscaSubmittedForIndex = -1;
+    saveBatchAuditState(state);
+    return 'next';
+  }
+
+  private async stepBatchAudit(): Promise<void> {
+    const state = loadBatchAuditState();
+    if (!state) return;
+    this.auditState = state;
+
+    const currentTurma = state.queue[state.currentIndex];
+    if (!currentTurma) {
+      state.phase = 'completed';
+      saveBatchAuditState(state);
+      this.render();
+      return;
+    }
+
+    const key = this.turmaSelectionKey(currentTurma);
+
+    // Etapa 1: Coletando Notas da turma atual
+    if (this.detection.screen === 'lancar_notas' && state.phase === 'collecting_notas') {
+      try {
+        const allUnits = scrapeLancarNotasAllUnits(this.doc);
+        const activeScreen = scrapeLancarNotas(this.doc);
+        const unitChoice = resolveAuditTurmaUnitChoice(currentTurma, key, state.options);
+        const rawSnapshots = allUnits.map((u) => scrapedNotasToAuditSnapshot(u));
+        const chosenUnits = selectAuditUnits(rawSnapshots, unitChoice, activeScreen.unidadeAtiva);
+        state.notasByKey[key] = chosenUnits;
+        state.metaByKey[key] = turmaToAuditMeta(currentTurma, activeScreen);
+      } catch (err) {
+        state.warnings.push(`Turma ${currentTurma.turma}: falha ao ler notas (${(err as Error).message}).`);
+        state.notasByKey[key] = [];
+        state.metaByKey[key] = turmaToAuditMeta(currentTurma);
+      }
+      this.advanceAuditNotasPhase(state);
+      navigateBackToPortal(this.doc);
+      return;
+    }
+
+    // Etapa 2: Coletando FV (Verificar Avaliações não realizadas) da turma atual
+    if (this.detection.screen === 'avaliacoes_nao_realizadas' && state.phase === 'collecting_fv') {
+      try {
+        const fvScreens = scrapeAvaliacoesNaoRealizadasAllUnits(this.doc);
+        const fvSnapshots = fvScreens.map((u) => scrapedFvToAuditSnapshot(u));
+        const meta = state.metaByKey[key] ?? turmaToAuditMeta(currentTurma);
+        const notasSnapshots = state.notasByKey[key] ?? [];
+        state.results[state.currentIndex] = auditTurmaNotasVsFv(meta, notasSnapshots, fvSnapshots);
+        delete state.notasByKey[key];
+      } catch (err) {
+        const warn = `Turma ${currentTurma.turma}: falha ao ler FV (${(err as Error).message}).`;
+        state.warnings.push(warn);
+        const meta = state.metaByKey[key] ?? turmaToAuditMeta(currentTurma);
+        state.results[state.currentIndex] = auditTurmaNotasVsFv(meta, state.notasByKey[key] ?? [], [], [warn]);
+        delete state.notasByKey[key];
+      }
+
+      state.currentIndex += 1;
+      if (state.currentIndex >= state.queue.length) {
+        state.phase = 'completed';
+      } else {
+        state.phase = 'going_fv_menu';
+        state.buscaSubmittedForIndex = -1;
+      }
+      saveBatchAuditState(state);
+      navigateBackToPortal(this.doc);
+      return;
+    }
+
+    // Roteador compartilhado: Consulta de Turma (buscaPadrao/busca.jsf)
+    if (this.detection.screen === 'busca_turma' && state.phase === 'selecting_fv_turma') {
+      const actionLink = findBuscaTurmaActionLink(this.doc, currentTurma);
+      if (actionLink) {
+        state.phase = 'collecting_fv';
+        saveBatchAuditState(state);
+        actionLink.click();
+        return;
+      }
+
+      if (state.buscaSubmittedForIndex !== state.currentIndex) {
+        const submitBtn = findBuscaTurmaSubmitButton(this.doc);
+        if (submitBtn) {
+          state.buscaSubmittedForIndex = state.currentIndex;
+          saveBatchAuditState(state);
+          submitBtn.click();
+          return;
+        }
+      }
+
+      const nextStatus = this.finalizeAuditTurmaWithoutFv(
+        state,
+        currentTurma,
+        `Turma ${currentTurma.turma}: não localizada em Consulta de Turma (FV); pendências calculadas sem cruzamento de FV.`
+      );
+      if (nextStatus === 'completed') {
+        navigateBackToPortal(this.doc);
+        return;
+      }
+      state.phase = 'selecting_fv_turma';
+      saveBatchAuditState(state);
+      this.render();
+      void this.stepBatchAudit();
+      return;
+    }
+
+    // Portal Docente: disparar Lançar Resultados (Pass 1) ou Menu FV (Pass 2)
+    if (this.detection.screen === 'portal_docente') {
+      if (state.phase === 'going_notas') {
+        const link = findPortalActionLink(this.doc, currentTurma, 'notas');
+        if (!link) {
+          state.warnings.push(`Turma ${currentTurma.turma}: link "Lançar Resultados" não encontrado no portal.`);
+          state.notasByKey[key] = [];
+          state.metaByKey[key] = turmaToAuditMeta(currentTurma);
+          this.advanceAuditNotasPhase(state);
+          this.render();
+          void this.stepBatchAudit();
+          return;
+        }
+        state.phase = 'collecting_notas';
+        saveBatchAuditState(state);
+        link.click();
+        return;
+      }
+
+      if (state.phase === 'going_fv_menu') {
+        const directFv = findPortalFvDirectLink(this.doc, currentTurma);
+        if (directFv) {
+          state.phase = 'collecting_fv';
+          saveBatchAuditState(state);
+          directFv.click();
+          return;
+        }
+
+        state.phase = 'selecting_fv_turma';
+        state.buscaSubmittedForIndex = -1;
+        saveBatchAuditState(state);
+        const triggered = triggerPortalFvMenu(this.doc);
+        if (!triggered) {
+          const nextStatus = this.finalizeAuditTurmaWithoutFv(
+            state,
+            currentTurma,
+            `Turma ${currentTurma.turma}: menu "Verificar Avaliações não realizadas" não encontrado no portal; pendências calculadas sem cruzamento de FV.`
+          );
+          if (nextStatus === 'next') {
+            state.phase = 'going_fv_menu';
+            saveBatchAuditState(state);
+            this.render();
+            void this.stepBatchAudit();
+          } else {
+            this.render();
+          }
+        }
+        return;
+      }
+    }
+  }
+
   public getDetection(): ScreenDetection {
     this.detection = detectSigeducScreen(this.doc, window.location.href);
     return this.detection;
@@ -407,12 +679,7 @@ export class PreenchePanelController {
   public open(): number {
     const t0 = performance.now();
     this.isOpen = true;
-    this.prevHtmlOverflow = this.doc.documentElement.style.overflow;
-    this.prevBodyOverflow = this.doc.body?.style.overflow ?? '';
-    if (window.innerWidth <= 640) {
-      this.doc.documentElement.style.overflow = 'hidden';
-      if (this.doc.body) this.doc.body.style.overflow = 'hidden';
-    }
+    this.syncPageScrollLock();
     this.refreshContext();
     this.render();
     return performance.now() - t0;
@@ -420,8 +687,7 @@ export class PreenchePanelController {
 
   public close(): void {
     this.isOpen = false;
-    this.doc.documentElement.style.overflow = this.prevHtmlOverflow;
-    if (this.doc.body) this.doc.body.style.overflow = this.prevBodyOverflow;
+    this.syncPageScrollLock();
     // Zerar senhas da RAM ao fechar o painel
     this.notasRamPassword = '';
     this.freqRamPassword = '';
@@ -1391,6 +1657,8 @@ export class PreenchePanelController {
 
   private renderExtrairTab(): string {
     if (!this.scraped) {
+      if (this.auditState) return this.renderAuditCard();
+      if (this.batchState) return this.renderCetepAndBatchCard();
       return `
         <div class="ps-banner warn">
           Navegue até uma das telas suportadas para extrair dados:<br/>
@@ -1411,7 +1679,8 @@ export class PreenchePanelController {
 
     const isTemplate = this.scraped.kind === 'lancar_notas' || this.scraped.kind === 'lancar_frequencia';
     const xlsxLabel = isTemplate ? 'Baixar Modelo (.xlsx)' : 'Exportar .xlsx';
-    const hasBatchPriority = this.scraped.kind === 'portal_docente' && Boolean(this.batchState);
+    const hasBatchPriority =
+      this.scraped.kind === 'portal_docente' && (Boolean(this.batchState) || Boolean(this.auditState));
     const collapseTableMobile = this.scraped.kind === 'lancar_notas' && window.innerWidth <= 640;
 
     const previewTableHtml = `
@@ -1455,8 +1724,174 @@ export class PreenchePanelController {
            ${detectedInner}
          </section>`;
 
-    const cetepOrBatchCard = this.renderCetepAndBatchCard();
+    const cetepOrBatchCard = this.auditState ? this.renderAuditCard() : this.renderCetepAndBatchCard();
     return hasBatchPriority ? `${cetepOrBatchCard}${detectedCard}` : `${detectedCard}${cetepOrBatchCard}`;
+  }
+
+  private renderAuditCard(): string {
+    const as = this.auditState;
+    if (!as) return '';
+
+    const isActive =
+      as.phase === 'going_notas' ||
+      as.phase === 'collecting_notas' ||
+      as.phase === 'going_fv_menu' ||
+      as.phase === 'selecting_fv_turma' ||
+      as.phase === 'collecting_fv';
+
+    if (isActive) {
+      const total = as.queue.length;
+      const inPass2 =
+        as.phase === 'going_fv_menu' ||
+        as.phase === 'selecting_fv_turma' ||
+        as.phase === 'collecting_fv';
+      const totalSteps = Math.max(1, total * 2);
+      const completedSteps = inPass2 ? total + as.currentIndex : as.currentIndex;
+      const pct = Math.min(100, Math.round((completedSteps / totalSteps) * 100));
+      const cur = as.queue[as.currentIndex];
+      const stageLabel = inPass2
+        ? as.phase === 'selecting_fv_turma'
+          ? 'Etapa 2/2: selecionando turma em Consulta de Turma (FV)'
+          : 'Etapa 2/2: coletando Avaliações Não Realizadas (FV)'
+        : 'Etapa 1/2: coletando Notas lançadas';
+      return `
+        <section class="ps-card" id="ps-audit-card">
+          <h3 class="ps-card-title">Auditoria em Lote — Notas × FV</h3>
+          <div class="ps-banner info">
+            Auditando turma <strong>${Math.min(as.currentIndex + 1, total)}/${total}</strong>: <strong>${escapeHtml(cur?.turma ?? '')}</strong><br/>
+            ${escapeHtml(stageLabel)}. Aguarde a navegação automática...
+          </div>
+          <div class="ps-progress-wrap">
+            <div class="ps-progress-bar" id="ps-audit-progress" style="width:${pct}%"></div>
+          </div>
+          <button class="ps-btn ps-btn-danger ps-btn-block" id="ps-audit-cancel" type="button">Cancelar Auditoria</button>
+        </section>
+      `;
+    }
+
+    const validResults: AuditTurmaResult[] = as.results.filter(Boolean);
+    const summary = summarizeAuditBatch(validResults);
+    const bannerTone =
+      as.phase === 'completed' && as.errors.length === 0 && summary.totalPendenciasReais === 0 && summary.turmasAviso === 0
+        ? 'success'
+        : summary.totalPendenciasReais > 0
+          ? 'err'
+          : 'warn';
+
+    const statusTitle =
+      as.phase === 'completed'
+        ? `Auditoria concluída (${validResults.length}/${as.queue.length} turmas)`
+        : as.phase === 'cancelled'
+          ? `Auditoria cancelada (${validResults.length}/${as.queue.length} auditadas)`
+          : `Auditoria interrompida (${validResults.length}/${as.queue.length} auditadas)`;
+
+    const turmaItemsHtml = validResults
+      .map((r, idx) => {
+        const pillCls = r.status === 'ok' ? 'ok' : r.status === 'pendente' ? 'bad' : 'warn';
+        const pillText =
+          r.status === 'ok'
+            ? 'OK'
+            : r.status === 'pendente'
+              ? `${r.totalPendenciasReais} pendência(s)`
+              : 'Aviso';
+        const autoOpen = r.totalPendenciasReais > 0 && validResults.length <= 3 ? 'open' : '';
+
+        const unitsHtml = r.unidades
+          .map((u) => {
+            const unitRowsHtml =
+              u.itensPendentes.length > 0
+                ? `
+                  <div class="ps-audit-pending-wrap">
+                    <table class="ps-table">
+                      <thead><tr><th>Estudante</th><th>Atividade</th></tr></thead>
+                      <tbody>
+                        ${u.itensPendentes
+                          .map(
+                            (it) =>
+                              `<tr><td>${escapeHtml(it.estudante)}</td><td>${escapeHtml(it.atividadeNome)}</td></tr>`
+                          )
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                `
+                : '';
+
+            return `
+              <div class="ps-audit-unit-block">
+                <div class="ps-audit-unit-head">
+                  <strong>${escapeHtml(u.unidade)}</strong>
+                  <span class="ps-pill ${u.pendenciasReais > 0 ? 'bad' : u.warnings.length > 0 ? 'warn' : 'ok'}">
+                    ${u.pendenciasReais > 0 ? `${u.pendenciasReais} pend.` : u.warnings.length > 0 ? 'Aviso' : 'OK'}
+                  </span>
+                </div>
+                <div class="ps-muted">
+                  Em branco: <strong>${u.celulasEmBrancoNotas}</strong> • Cobertas FV: <strong>${u.fvMarcadosEmBrancoNotas}</strong> • FV não marc.: <strong>${u.fvNaoMarcadosTotal}</strong>
+                </div>
+                ${unitRowsHtml}
+              </div>
+            `;
+          })
+          .join('');
+
+        return `
+          <details class="ps-audit-turma" data-audit-turma-idx="${idx}" ${autoOpen}>
+            <summary>
+              <div class="ps-audit-turma-title">
+                <strong>${escapeHtml(r.turma)}</strong>
+                <span class="ps-muted">${escapeHtml(r.componente)} • ${escapeHtml(r.modalidade)}</span>
+              </div>
+              <span class="ps-pill ${pillCls}">${escapeHtml(pillText)}</span>
+            </summary>
+            <div class="ps-audit-turma-body">
+              ${unitsHtml || '<div class="ps-muted">Nenhuma unidade auditada.</div>'}
+              ${r.warnings.length ? `<ul class="ps-list">${r.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>` : ''}
+            </div>
+          </details>
+        `;
+      })
+      .join('');
+
+    const globalAlerts = [...as.errors, ...as.warnings];
+
+    return `
+      <section class="ps-card" id="ps-audit-card">
+        <h3 class="ps-card-title">Auditoria em Lote — Notas × FV</h3>
+        <div class="ps-banner ${bannerTone}" id="ps-audit-summary">
+          <strong>${escapeHtml(statusTitle)}</strong><br/>
+          <strong>${summary.turmasOk}</strong> turma(s) OK •
+          <strong>${summary.turmasPendentes}</strong> com pendências
+          ${summary.turmasAviso > 0 ? `• <strong>${summary.turmasAviso}</strong> com aviso` : ''}
+        </div>
+        <div class="ps-audit-kpis">
+          <div class="ps-audit-kpi ${summary.totalPendenciasReais > 0 ? 'bad' : 'ok'}" data-audit-kpi="pendencias">
+            <strong>${summary.totalPendenciasReais}</strong>
+            <span>Pendências reais (sem nota e sem FV)</span>
+          </div>
+          <div class="ps-audit-kpi warn" data-audit-kpi="branco_notas">
+            <strong>${summary.totalEmBrancoNotas}</strong>
+            <span>Em branco em Notas</span>
+          </div>
+          <div class="ps-audit-kpi ok" data-audit-kpi="cobertas_fv">
+            <strong>${summary.totalFvMarcadosCobertos}</strong>
+            <span>Já cobertas por FV</span>
+          </div>
+          <div class="ps-audit-kpi" data-audit-kpi="fv_nao_marcados">
+            <strong>${summary.totalFvNaoMarcados}</strong>
+            <span>Checkboxes FV não marcados</span>
+          </div>
+        </div>
+        ${globalAlerts.length ? `<ul class="ps-list">${globalAlerts.map((a) => `<li>${escapeHtml(a)}</li>`).join('')}</ul>` : ''}
+        <div class="ps-audit-list" id="ps-audit-results-list">
+          ${turmaItemsHtml || '<div class="ps-banner warn">Nenhum resultado coletado ainda.</div>'}
+        </div>
+        <div class="ps-row">
+          <button class="ps-btn ps-btn-success ps-btn-block" id="ps-audit-dl-xlsx" type="button" ${validResults.length === 0 ? 'disabled' : ''}>Exportar .xlsx</button>
+          <button class="ps-btn ps-btn-secondary" id="ps-audit-dl-csv" type="button" style="flex:1" ${validResults.length === 0 ? 'disabled' : ''}>Exportar .csv</button>
+        </div>
+        <button class="ps-btn ps-btn-secondary ps-btn-block" id="ps-audit-reset" type="button">Nova Auditoria</button>
+      </section>
+    `;
   }
 
   private renderCetepControlsHtml(): string {
@@ -1581,7 +2016,9 @@ export class PreenchePanelController {
     this.initPortalSelection(portal);
     const selectedCount = portal.turmas.filter((t) => this.batchSelectedTurmaKeys.has(this.turmaSelectionKey(t))).length;
 
-    const unitLabelShort = (u: BatchUnitChoice) => (u === 'active' ? 'Ativa' : u === 'final' ? 'Res. Final' : `${u}ª Un.`);
+    const isAuditMode = this.portalBatchMode === 'audit';
+    const unitLabelShort = (u: BatchUnitChoice | AuditUnitChoice) =>
+      u === 'active' ? 'Ativa' : u === 'final' ? 'Res. Final' : u === 'all' ? 'Todas' : `${u}ª Un.`;
 
     const turmaChecks = portal.turmas
       .map((t) => {
@@ -1593,8 +2030,14 @@ export class PreenchePanelController {
           componente: t.componente,
         });
         const isSemestral = idInfo.modalidade === 'Técnico' || /semestr/i.test(t.periodicidade ?? '');
-        const defaultChoice = isSemestral ? this.batchUnitTecnico : this.batchUnitMedio;
-        const overrideVal = this.batchTurmaUnitOverrides[key];
+        const defaultChoice = isAuditMode
+          ? isSemestral
+            ? this.auditUnitTecnico
+            : this.auditUnitMedio
+          : isSemestral
+            ? this.batchUnitTecnico
+            : this.batchUnitMedio;
+        const overrideVal = isAuditMode ? this.auditTurmaUnitOverrides[key] : this.batchTurmaUnitOverrides[key];
         const checked = this.batchSelectedTurmaKeys.has(key);
         return `
           <div class="ps-check-row ps-turma-card">
@@ -1608,22 +2051,56 @@ export class PreenchePanelController {
                 <span class="ps-muted ps-turma-meta">${escapeHtml(idInfo.curso)} • ${escapeHtml(t.componente)} (${t.qtdEstudantes} alunos)</span>
               </div>
             </label>
-            <select class="ps-select ps-batch-turma-unit" data-turma-key="${escapeHtml(key)}" aria-label="Unidade de ${escapeHtml(t.turma)}">
+            <select class="ps-select ${isAuditMode ? 'ps-audit-turma-unit' : 'ps-batch-turma-unit'}" data-turma-key="${escapeHtml(key)}" aria-label="Unidade de ${escapeHtml(t.turma)}">
               <option value="" ${!overrideVal ? 'selected' : ''}>Padrão (${unitLabelShort(defaultChoice)})</option>
               <option value="active" ${overrideVal === 'active' ? 'selected' : ''}>Ativa</option>
               <option value="1" ${overrideVal === '1' ? 'selected' : ''}>1ª Un.</option>
               <option value="2" ${overrideVal === '2' ? 'selected' : ''}>2ª Un.</option>
               ${isSemestral ? '' : `<option value="3" ${overrideVal === '3' ? 'selected' : ''}>3ª Un.</option>`}
-              <option value="final" ${overrideVal === 'final' ? 'selected' : ''}>Res. Final</option>
+              ${
+                isAuditMode
+                  ? `<option value="all" ${overrideVal === 'all' ? 'selected' : ''}>Todas</option>`
+                  : `<option value="final" ${overrideVal === 'final' ? 'selected' : ''}>Res. Final</option>`
+              }
             </select>
           </div>
         `;
       })
       .join('');
 
-    return `
-      <section class="ps-card" id="ps-batch-card">
-        <h3 class="ps-card-title">Extração em Lote — Padrão CETEP</h3>
+    const modeSwitchHtml = `
+      <div class="ps-mode-switch" role="tablist" aria-label="Operação em lote no Portal Docente">
+        <button class="ps-mode-btn ${!isAuditMode ? 'active' : ''}" id="ps-portal-mode-cetep" type="button" role="tab" aria-selected="${!isAuditMode}">Extrair CETEP</button>
+        <button class="ps-mode-btn ${isAuditMode ? 'active' : ''}" id="ps-portal-mode-audit" type="button" role="tab" aria-selected="${isAuditMode}">Auditar Notas × FV</button>
+      </div>
+    `;
+
+    const modeSpecificControls = isAuditMode
+      ? `
+        <div class="ps-muted">Cruza Notas × Verificar Avaliações não realizadas (FV) por correspondência exata e destaca células sem nota e sem FV.</div>
+        <div class="ps-grid-2">
+          <div class="ps-field">
+            <label class="ps-label" for="ps-audit-unit-medio">Unidade Ensino Médio</label>
+            <select class="ps-select" id="ps-audit-unit-medio">
+              <option value="active" ${this.auditUnitMedio === 'active' ? 'selected' : ''}>Ativa / mais recente</option>
+              <option value="1" ${this.auditUnitMedio === '1' ? 'selected' : ''}>1ª Unidade</option>
+              <option value="2" ${this.auditUnitMedio === '2' ? 'selected' : ''}>2ª Unidade</option>
+              <option value="3" ${this.auditUnitMedio === '3' ? 'selected' : ''}>3ª Unidade</option>
+              <option value="all" ${this.auditUnitMedio === 'all' ? 'selected' : ''}>Todas as unidades</option>
+            </select>
+          </div>
+          <div class="ps-field">
+            <label class="ps-label" for="ps-audit-unit-tecnico">Unidade Técnico</label>
+            <select class="ps-select" id="ps-audit-unit-tecnico">
+              <option value="active" ${this.auditUnitTecnico === 'active' ? 'selected' : ''}>Ativa / mais recente</option>
+              <option value="1" ${this.auditUnitTecnico === '1' ? 'selected' : ''}>1ª Unidade</option>
+              <option value="2" ${this.auditUnitTecnico === '2' ? 'selected' : ''}>2ª Unidade</option>
+              <option value="all" ${this.auditUnitTecnico === 'all' ? 'selected' : ''}>Todas as unidades</option>
+            </select>
+          </div>
+        </div>
+      `
+      : `
         <div class="ps-muted">Configure unidades distintas por modalidade (ou por turma individual) e gere o .xlsx consolidado agrupado.</div>
         <div class="ps-grid-2">
           <div class="ps-field">
@@ -1651,6 +2128,21 @@ export class PreenchePanelController {
           <input type="checkbox" id="ps-batch-include-mat" ${this.batchIncludeMatricula ? 'checked' : ''} />
           <span>Incluir Matrícula via tela de Frequência (mais lento)</span>
         </label>
+      `;
+
+    const actionButtonHtml = isAuditMode
+      ? `<button class="ps-btn ps-btn-primary ps-btn-block" id="ps-audit-start" type="button" ${selectedCount === 0 ? 'disabled' : ''}>
+           Auditar Pendências (${selectedCount} turma(s))
+         </button>`
+      : `<button class="ps-btn ps-btn-primary ps-btn-block" id="ps-batch-start" type="button" ${selectedCount === 0 ? 'disabled' : ''}>
+           Extrair Lote CETEP (${selectedCount} turma(s))
+         </button>`;
+
+    return `
+      <section class="ps-card" id="ps-batch-card">
+        <h3 class="ps-card-title">${isAuditMode ? 'Auditoria em Lote — Pendências (Notas × FV)' : 'Extração em Lote — Padrão CETEP'}</h3>
+        ${modeSwitchHtml}
+        ${modeSpecificControls}
         <div class="ps-row" style="justify-content:space-between;align-items:center;">
           <span class="ps-label">Turmas (${selectedCount}/${portal.turmas.length})</span>
           <button class="ps-btn ps-btn-secondary" id="ps-batch-toggle-all" type="button" style="padding:4px 10px;min-height:30px;font-size:0.8em;">
@@ -1660,9 +2152,7 @@ export class PreenchePanelController {
         <div class="ps-turma-list" id="ps-batch-turma-list">
           ${turmaChecks || '<div class="ps-banner warn">Nenhuma turma encontrada no Portal Docente.</div>'}
         </div>
-        <button class="ps-btn ps-btn-primary ps-btn-block" id="ps-batch-start" type="button" ${selectedCount === 0 ? 'disabled' : ''}>
-          Extrair Lote CETEP (${selectedCount} turma(s))
-        </button>
+        ${actionButtonHtml}
       </section>
     `;
   }
@@ -2153,10 +2643,43 @@ export class PreenchePanelController {
       });
     }
 
+    q<HTMLButtonElement>('ps-portal-mode-cetep')?.addEventListener('click', () => {
+      this.portalBatchMode = 'cetep';
+      this.render();
+    });
+
+    q<HTMLButtonElement>('ps-portal-mode-audit')?.addEventListener('click', () => {
+      this.portalBatchMode = 'audit';
+      this.render();
+    });
+
+    q<HTMLSelectElement>('ps-audit-unit-medio')?.addEventListener('change', (ev) => {
+      this.auditUnitMedio = (ev.target as HTMLSelectElement).value as AuditUnitChoice;
+      this.render();
+    });
+
+    q<HTMLSelectElement>('ps-audit-unit-tecnico')?.addEventListener('change', (ev) => {
+      this.auditUnitTecnico = (ev.target as HTMLSelectElement).value as AuditUnitChoice;
+      this.render();
+    });
+
+    for (const sel of Array.from(this.shadow.querySelectorAll('.ps-audit-turma-unit'))) {
+      sel.addEventListener('change', (ev) => {
+        const el = ev.target as HTMLSelectElement;
+        const key = el.dataset.turmaKey ?? '';
+        if (!key) return;
+        if (el.value) this.auditTurmaUnitOverrides[key] = el.value as AuditUnitChoice;
+        else delete this.auditTurmaUnitOverrides[key];
+      });
+    }
+
     q<HTMLButtonElement>('ps-batch-start')?.addEventListener('click', () => {
       if (this.scraped?.kind !== 'portal_docente') return;
       const selected = this.scraped.turmas.filter((t) => this.batchSelectedTurmaKeys.has(this.turmaSelectionKey(t)));
       if (selected.length === 0) return;
+
+      clearBatchAuditState();
+      this.auditState = null;
 
       const state: BatchExtractState = {
         queue: selected,
@@ -2181,6 +2704,80 @@ export class PreenchePanelController {
       saveBatchExtractState(state);
       this.render();
       void this.stepBatchExtraction();
+    });
+
+    q<HTMLButtonElement>('ps-audit-start')?.addEventListener('click', () => {
+      if (this.scraped?.kind !== 'portal_docente') return;
+      const selected = this.scraped.turmas.filter((t) => this.batchSelectedTurmaKeys.has(this.turmaSelectionKey(t)));
+      if (selected.length === 0) return;
+
+      clearBatchExtractState();
+      this.batchState = null;
+
+      const state: BatchAuditState = {
+        queue: selected,
+        currentIndex: 0,
+        phase: 'going_notas',
+        options: {
+          unitMedio: this.auditUnitMedio,
+          unitTecnico: this.auditUnitTecnico,
+          turmaUnitOverrides: { ...this.auditTurmaUnitOverrides },
+        },
+        notasByKey: {},
+        metaByKey: {},
+        results: [],
+        warnings: [],
+        errors: [],
+        buscaSubmittedForIndex: -1,
+        startedAt: Date.now(),
+        docente: this.scraped.docente,
+      };
+      this.auditState = state;
+      saveBatchAuditState(state);
+      this.render();
+      void this.stepBatchAudit();
+    });
+
+    q<HTMLButtonElement>('ps-audit-cancel')?.addEventListener('click', () => {
+      if (this.auditTimer !== null) {
+        window.clearTimeout(this.auditTimer);
+        this.auditTimer = null;
+      }
+      const st = loadBatchAuditState() ?? this.auditState;
+      if (st) {
+        st.phase = 'cancelled';
+        saveBatchAuditState(st);
+        this.auditState = st;
+      }
+      this.render();
+    });
+
+    q<HTMLButtonElement>('ps-audit-dl-xlsx')?.addEventListener('click', () => {
+      const validResults = (this.auditState?.results ?? []).filter(Boolean);
+      if (validResults.length === 0) return;
+      const buf = exportAuditToXlsxBuffer(validResults);
+      downloadBlob(
+        new Blob([buf.slice().buffer], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        }),
+        'auditoria_pendencias_notas_fv.xlsx'
+      );
+    });
+
+    q<HTMLButtonElement>('ps-audit-dl-csv')?.addEventListener('click', () => {
+      const validResults = (this.auditState?.results ?? []).filter(Boolean);
+      if (validResults.length === 0) return;
+      const csv = exportAuditToCsv(validResults);
+      downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'auditoria_pendencias_notas_fv.csv');
+    });
+
+    q<HTMLButtonElement>('ps-audit-reset')?.addEventListener('click', () => {
+      clearBatchAuditState();
+      this.auditState = null;
+      this.portalBatchMode = 'audit';
+      this.batchTurmasInitialized = false;
+      this.refreshContext();
+      this.render();
     });
 
     q<HTMLButtonElement>('ps-batch-cancel')?.addEventListener('click', () => {

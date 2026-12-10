@@ -117,9 +117,10 @@ As sugestões são organizadas sob a ótica de engenharia sênior, equilibrando 
   - Garantir que a listagem do Edge Add-ons (e demais lojas) reconheça automaticamente **Português (Brasil)** para o público brasileiro.
 - **Impacto técnico / Riscos:** Alteração simples em `scripts/build.mjs`, mantendo tamanho do pacote dentro do SLA (`< 1536 KB`).
 
-### 8. Auditoria em Lote de Pendências de Notas e FV (`Portal do Docente`)
+### 8. Auditoria em Lote de Pendências de Notas e FV (`Portal do Docente`) — `[Concluído]`
 - **Prioridade:** P1 — Alta
 - **Dificuldade:** Alta
+- **Status:** Concluído (`src/core/audit-pendencias.ts` com cruzamento estritamente exato Notas × FV via `normalizeName()`, separando pendências reais [sem nota e sem FV], em branco em Notas, cobertas por FV e checkboxes FV não marcados + exportação local `.xlsx` [`Resumo Pendências` + `Detalhamento`] e `.csv`; `src/sigeduc/detector.ts` com detecção de `busca_turma` segura contra forward JSF; `src/sigeduc/scraper.ts` com `scrapeAvaliacoesNaoRealizadasAllUnits()`; `src/sigeduc/batch-extract.ts` com máquina de estados `preenche_sigeduc_batch_audit_v1` percorrendo `Lançar Resultados`, `JSCookMenu`, `buscaPadrao/busca.jsf` e `Verificar Avaliações não realizadas`; UI interativa no Shadow DOM `src/ui/panel.ts` reaproveitando checklist de turmas e seletor de unidade incluindo `Todas as unidades`; sincronização de `docs/privacidade.html`; cobertura unitária `tests/unit/audit-pendencias.test.ts`, E2E `3F` e aprovação no Crítico Independente Modo Cego com `0 grave, 0 médio, 0 menor`).
 - **Contexto:** Ao fechar uma unidade em várias turmas, o docente precisa conferir manualmente turma por turma se ficou algum aluno sem nota lançada e sem registro correspondente em **Verificar Avaliações não realizadas (FV)**, o que gera risco de pendências esquecidas no fechamento do diário.
 - **Comportamento esperado:**
   - **Escopo:** Funcionar em lote a partir do **Portal do Docente** (`portal_docente`), reaproveitando o checklist de turmas e o seletor de unidade já existente (`Ativa / mais recente`, `1ª`, `2ª`, `3ª` ou `Todas as unidades`).

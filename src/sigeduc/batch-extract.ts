@@ -1,8 +1,21 @@
+import {
+  type AuditFvUnitSnapshot,
+  type AuditNotasUnitSnapshot,
+  type AuditTurmaMeta,
+  type AuditTurmaResult,
+  type AuditUnitChoice,
+} from '../core/audit-pendencias';
 import { parseTurmaIdentity, type CetepStudentRow, type CetepTurmaData } from '../core/cetep';
 import { cleanDisplayName, normalizeName } from '../core/normalize';
-import { scrapeLancarFrequencia, type ScrapedNotasScreen, type ScrapedTurma } from './scraper';
+import {
+  scrapeLancarFrequencia,
+  type ScrapedNaoRealizadasScreen,
+  type ScrapedNotasScreen,
+  type ScrapedTurma,
+} from './scraper';
 
 export const BATCH_EXTRACT_STORAGE_KEY = 'preenche_sigeduc_batch_extract_v1';
+export const BATCH_AUDIT_STORAGE_KEY = 'preenche_sigeduc_batch_audit_v1';
 
 export type BatchUnitChoice = 'active' | '1' | '2' | '3' | 'final';
 export type BatchPhase =
@@ -260,4 +273,302 @@ export async function collectMatriculasFromFrequencia(doc: Document, timeoutMs =
     }
   }
   return map;
+}
+
+// ---------------------------------------------------------------------------
+// Auditoria em Lote de Pendências (Notas × FV)
+// ---------------------------------------------------------------------------
+
+export type BatchAuditPhase =
+  | 'going_notas'
+  | 'collecting_notas'
+  | 'going_fv_menu'
+  | 'selecting_fv_turma'
+  | 'collecting_fv'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export interface BatchAuditOptions {
+  unitMedio: AuditUnitChoice;
+  unitTecnico: AuditUnitChoice;
+  turmaUnitOverrides: Record<string, AuditUnitChoice>;
+}
+
+export interface BatchAuditState {
+  queue: ScrapedTurma[];
+  currentIndex: number;
+  phase: BatchAuditPhase;
+  options: BatchAuditOptions;
+  notasByKey: Record<string, AuditNotasUnitSnapshot[]>;
+  metaByKey: Record<string, AuditTurmaMeta>;
+  results: AuditTurmaResult[];
+  warnings: string[];
+  errors: string[];
+  buscaSubmittedForIndex: number;
+  startedAt: number;
+  docente: string;
+}
+
+export function resolveAuditTurmaUnitChoice(
+  turma: ScrapedTurma,
+  turmaKey: string,
+  options: BatchAuditOptions
+): AuditUnitChoice {
+  const override = options.turmaUnitOverrides?.[turmaKey];
+  if (override) return override;
+
+  const idInfo = parseTurmaIdentity({
+    turma: turma.turma,
+    ofertaEnsino: turma.ofertaEnsino,
+    serie: turma.serie,
+    componente: turma.componente,
+  });
+  if (idInfo.modalidade === 'Técnico' || /semestr/i.test(turma.periodicidade ?? '')) {
+    return options.unitTecnico;
+  }
+  return options.unitMedio;
+}
+
+export function saveBatchAuditState(state: BatchAuditState | null): void {
+  try {
+    if (!state) {
+      window.sessionStorage.removeItem(BATCH_AUDIT_STORAGE_KEY);
+      return;
+    }
+    window.sessionStorage.setItem(BATCH_AUDIT_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // sessionStorage indisponível
+  }
+}
+
+export function loadBatchAuditState(): BatchAuditState | null {
+  try {
+    const raw = window.sessionStorage.getItem(BATCH_AUDIT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as BatchAuditState;
+    if (!parsed || !Array.isArray(parsed.queue) || parsed.queue.length === 0) return null;
+    if (Date.now() - (parsed.startedAt ?? 0) > 60 * 60 * 1000) {
+      window.sessionStorage.removeItem(BATCH_AUDIT_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearBatchAuditState(): void {
+  try {
+    window.sessionStorage.removeItem(BATCH_AUDIT_STORAGE_KEY);
+  } catch {
+    // noop
+  }
+}
+
+export function turmaToAuditMeta(
+  turma: ScrapedTurma,
+  scr?: Partial<ScrapedNotasScreen>
+): AuditTurmaMeta {
+  const identity = parseTurmaIdentity({
+    turma: turma.turma,
+    ofertaEnsino: turma.ofertaEnsino,
+    serie: turma.serie,
+    componente: turma.componente || scr?.componente,
+    fullTurmaHeader: scr?.turma,
+  });
+  return {
+    idTurmaComponente: turma.idTurmaComponente,
+    turma: turma.turma || identity.codigo,
+    escola: scr?.escola || turma.escola || '',
+    componente: turma.componente || scr?.componente || '',
+    modalidade: identity.modalidade,
+    turno: identity.turno,
+    curso: identity.curso,
+  };
+}
+
+export function scrapedNotasToAuditSnapshot(scr: ScrapedNotasScreen): AuditNotasUnitSnapshot {
+  return {
+    unidade: scr.unidadeAtiva || '1ª Unidade',
+    atividades: scr.atividades.map((a) => ({
+      idAvaliacao: a.idAvaliacao,
+      nome: a.nome,
+      valorMax: a.valorMax,
+      disabled: a.disabled,
+    })),
+    alunos: scr.alunos.map((st) => ({
+      nome: cleanDisplayName(st.nome),
+      notasAtividades: { ...st.notasAtividades },
+      disabledMap: { ...st.disabledMap },
+    })),
+  };
+}
+
+export function scrapedFvToAuditSnapshot(scr: ScrapedNaoRealizadasScreen): AuditFvUnitSnapshot {
+  return {
+    unidade: scr.unidadeAtiva || '1ª Unidade',
+    atividades: scr.atividades.map((a) => ({
+      idAvaliacao: a.idAvaliacao,
+      nome: a.nome,
+      valorMax: a.valorMax,
+      disabled: a.disabled,
+    })),
+    alunos: scr.alunos.map((st) => ({
+      nome: cleanDisplayName(st.nome),
+      checkedMap: { ...st.checkedMap },
+      ...(st.disabledMap ? { disabledMap: { ...st.disabledMap } } : {}),
+    })),
+  };
+}
+
+/**
+ * Verifica se há link direto na linha da turma no Portal Docente para Avaliações Não Realizadas (FV).
+ */
+export function findPortalFvDirectLink(doc: Document, turma: ScrapedTurma): HTMLAnchorElement | null {
+  const table = doc.querySelector('table[id$="turmasProfessorTable"]');
+  if (!table) return null;
+  const rows = Array.from(table.querySelectorAll('tbody tr.linhaPar, tbody tr.linhaImpar'));
+  let targetRow: Element | null = null;
+
+  if (turma.idTurmaComponente) {
+    targetRow =
+      rows.find((row) =>
+        Boolean(row.querySelector(`a[onclick*="'idTurmaComponente':'${turma.idTurmaComponente}'"]`))
+      ) ?? null;
+  }
+  if (!targetRow) {
+    const targetCod = normalizeName(turma.turma);
+    const targetComp = normalizeName(turma.componente);
+    targetRow =
+      rows.find((row) => {
+        const tds = Array.from(row.querySelectorAll('td'));
+        if (tds.length < 7) return false;
+        return normalizeName(tds[0].textContent ?? '') === targetCod && normalizeName(tds[6].textContent ?? '') === targetComp;
+      }) ?? null;
+  }
+  if (!targetRow) return null;
+
+  const links = Array.from(targetRow.querySelectorAll('a')) as HTMLAnchorElement[];
+  return (
+    links.find((a) => (a.getAttribute('href') ?? '').includes('form_estudantes_realizacoes_avaliacoes')) ?? null
+  );
+}
+
+/**
+ * Aciona o menu do SIGEduc "Notas -> Verificar Avaliações não realizadas" (JSCookMenu ou link direto)
+ * preservando javax.faces.ViewState e DOUBLE_CHECK_TOKEN.
+ */
+export function triggerPortalFvMenu(doc: Document): boolean {
+  const targetMethod = 'buscaTurmaComponenteMBean.iniciarBuscaTurmaInformarAvaliacoesNaoRealizadas';
+
+  // 1. Link direto ou onclick explícito (ex.: link de menu simples)
+  const directLink = Array.from(doc.querySelectorAll('a')).find((a) => {
+    const onclick = a.getAttribute('onclick') ?? '';
+    const href = a.getAttribute('href') ?? '';
+    return onclick.includes(targetMethod) || href.includes('buscaPadrao/busca.jsf');
+  }) as HTMLAnchorElement | undefined;
+  if (directLink) {
+    directLink.click();
+    return true;
+  }
+
+  // 2. Formulário Tomahawk JSCookMenu (padrão real do SIGEduc-BA em docente.jsf)
+  const jscookInput = doc.querySelector('input[name="jscook_action"]') as HTMLInputElement | null;
+  const menuForm = jscookInput?.closest('form') as HTMLFormElement | null;
+  if (jscookInput && menuForm) {
+    let actionToken = `A]#{${targetMethod}}`;
+    const tokenRegex = new RegExp(
+      `['"]([^'"]*A\\]#\\{${targetMethod.replace('.', '\\.')}\\})['"]`
+    );
+    for (const sc of Array.from(doc.querySelectorAll('script'))) {
+      const m = (sc.textContent ?? '').match(tokenRegex);
+      if (m?.[1]) {
+        actionToken = m[1];
+        break;
+      }
+    }
+    jscookInput.value = actionToken;
+    menuForm.submit();
+    return true;
+  }
+
+  // 3. Fallback por item renderizado do JSCookMenu
+  const menuItems = Array.from(doc.querySelectorAll('td.ThemeOfficeMenuItemText, tr[onmouseup*="cmItemMouseUp"]'));
+  const fvItem = menuItems.find((el) =>
+    /verificar\s+avalia[cç][oõ]es\s+n[aã]o\s+realizadas/i.test(el.textContent ?? '')
+  ) as HTMLElement | undefined;
+  if (fvItem) {
+    const targetRow = (fvItem.closest('tr') ?? fvItem) as HTMLElement;
+    targetRow.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+    targetRow.click();
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Localiza na tela compartilhada Consulta de Turma (buscaPadrao/busca.jsf) o botão/link da turma alvo.
+ */
+export function findBuscaTurmaActionLink(doc: Document, turma: ScrapedTurma): HTMLElement | null {
+  const tables = [
+    ...Array.from(doc.querySelectorAll('table.listagem')),
+    ...Array.from(doc.querySelectorAll('form#formAjustesTurma table')),
+    ...Array.from(doc.querySelectorAll('table')),
+  ];
+  const seen = new Set<Element>();
+  const rows: Element[] = [];
+  for (const tbl of tables) {
+    if (seen.has(tbl)) continue;
+    seen.add(tbl);
+    rows.push(...Array.from(tbl.querySelectorAll('tbody tr')));
+  }
+
+  let targetRow: Element | null = null;
+  if (turma.idTurmaComponente) {
+    const id = turma.idTurmaComponente;
+    targetRow =
+      rows.find((row) =>
+        Boolean(
+          row.querySelector(
+            `a[onclick*="'idTurmaComponente':'${id}'"], a[onclick*="'idTurmaComp':'${id}'"], a[href*="turma=${id}"], a[href*="idTurmaComponente=${id}"]`
+          )
+        )
+      ) ?? null;
+  }
+
+  if (!targetRow) {
+    const targetCod = normalizeName(turma.turma);
+    const targetComp = normalizeName(turma.componente);
+    targetRow =
+      rows.find((row) => {
+        const normRow = normalizeName(row.textContent ?? '');
+        if (!normRow) return false;
+        const hasCod = targetCod ? normRow.includes(targetCod) : false;
+        const hasComp = targetComp ? normRow.includes(targetComp) : true;
+        return hasCod && hasComp;
+      }) ?? null;
+  }
+
+  if (!targetRow) return null;
+
+  const links = Array.from(targetRow.querySelectorAll('a')) as HTMLAnchorElement[];
+  const preferred =
+    links.find((a) => (a.getAttribute('href') ?? '').includes('form_estudantes_realizacoes_avaliacoes')) ??
+    links.find((a) => (a.getAttribute('onclick') ?? '').includes('jsfcljs')) ??
+    links[links.length - 1];
+  if (preferred) return preferred;
+
+  const submitBtn = targetRow.querySelector('input[type="image"], input[type="submit"], button') as HTMLElement | null;
+  return submitBtn;
+}
+
+export function findBuscaTurmaSubmitButton(doc: Document): HTMLElement | null {
+  return (
+    (doc.getElementById('formAjustesTurma:btConfirmarAjustes') as HTMLElement | null) ??
+    (doc.querySelector(
+      'form#formAjustesTurma input[type="submit"], form#formAjustesTurma button[type="submit"], input[value="Buscar"]'
+    ) as HTMLElement | null)
+  );
 }
