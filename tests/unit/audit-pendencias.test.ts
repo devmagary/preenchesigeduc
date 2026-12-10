@@ -94,6 +94,64 @@ describe('Auditoria de Pendências Notas × FV (P1 #8)', () => {
     ]);
   });
 
+  it('detecta pendência real em unidade encerrada (disabled em Lançar Resultados) quando há checkbox FV desmarcado e trata value="FV"', () => {
+    // Espelha o cenário real do SIGEduc-BA (ex.: 1ª Unidade fechada com inputs disabled=true,
+    // alunos com nota mostrando [?] em FV, 2 atividades com value="FV" + checked=true e 1 atividade vazia + checked=false).
+    const notas: AuditNotasUnitSnapshot[] = [
+      {
+        unidade: '1ª Unidade',
+        atividades: [
+          { idAvaliacao: '5730400', nome: 'Atividades em sala', valorMax: 3.0, disabled: true },
+          { idAvaliacao: '5730401', nome: 'TESTE', valorMax: 3.0, disabled: true },
+          { idAvaliacao: '5730402', nome: 'SIMULADO', valorMax: 4.0, disabled: true },
+        ],
+        alunos: [
+          {
+            nome: 'ADSON DA SILVA BORGES',
+            notasAtividades: { '5730400': '3.0', '5730401': '2.5', '5730402': '3.5' },
+            disabledMap: { '5730400': true, '5730401': true, '5730402': true },
+          },
+          {
+            nome: 'ANNA SOPHIA DOS SANTOS DE JESUS',
+            notasAtividades: { '5730400': 'FV', '5730401': 'FV', '5730402': '' },
+            disabledMap: { '5730400': true, '5730401': true, '5730402': true },
+          },
+        ],
+      },
+    ];
+
+    const fv: AuditFvUnitSnapshot[] = [
+      {
+        unidade: '1ª Unidade',
+        atividades: [
+          { idAvaliacao: '5730400', nome: 'Atividades em sala', valorMax: 3.0, disabled: false },
+          { idAvaliacao: '5730401', nome: 'TESTE', valorMax: 3.0, disabled: false },
+          { idAvaliacao: '5730402', nome: 'SIMULADO', valorMax: 4.0, disabled: false },
+        ],
+        alunos: [
+          // ADSON tem [?] em todas as colunas -> checkedMap vazio (nenhum checkbox!)
+          { nome: 'ADSON DA SILVA BORGES', checkedMap: {} },
+          // ANNA SOPHIA tem 2 marcados e SIMULADO desmarcado!
+          {
+            nome: 'ANNA SOPHIA DOS SANTOS DE JESUS',
+            checkedMap: { '5730400': true, '5730401': true, '5730402': false },
+            disabledMap: { '5730400': false, '5730401': false, '5730402': false },
+          },
+        ],
+      },
+    ];
+
+    const res = auditTurmaNotasVsFv(baseMeta, notas, fv);
+    expect(res.status).toBe('pendente');
+    expect(res.totalEmBrancoNotas).toBe(3);
+    expect(res.totalFvMarcadosCobertos).toBe(2);
+    expect(res.totalFvNaoMarcados).toBe(1);
+    expect(res.totalPendenciasReais).toBe(1);
+    expect(res.unidades[0].itensPendentes.map((i) => `${i.estudante}:${i.atividadeNome}`)).toEqual([
+      'ANNA SOPHIA DOS SANTOS DE JESUS:SIMULADO',
+    ]);
+  });
+
   it('ignora atividades ou células desabilitadas e bloqueia homônimos sem atribuição ambígua', () => {
     const notas: AuditNotasUnitSnapshot[] = [
       {
@@ -114,7 +172,7 @@ describe('Auditoria de Pendências Notas × FV (P1 #8)', () => {
       {
         unidade: '1ª Unidade',
         atividades: [{ idAvaliacao: '102', nome: 'Avaliação Aberta', valorMax: 5.0, disabled: false }],
-        alunos: [{ nome: 'MARIA SOUZA', checkedMap: { '102': false } }],
+        alunos: [{ nome: 'MARIA SOUZA', checkedMap: { '102': false }, disabledMap: { '102': true } }],
       },
     ];
 

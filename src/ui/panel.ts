@@ -205,8 +205,8 @@ export class PreenchePanelController {
   private batchState: BatchExtractState | null = null;
   private batchTimer: number | null = null;
 
-  private auditUnitMedio: AuditUnitChoice = 'active';
-  private auditUnitTecnico: AuditUnitChoice = 'active';
+  private auditUnitMedio: AuditUnitChoice = 'all';
+  private auditUnitTecnico: AuditUnitChoice = 'all';
   private auditTurmaUnitOverrides: Record<string, AuditUnitChoice> = {};
   private auditState: BatchAuditState | null = null;
   private auditTimer: number | null = null;

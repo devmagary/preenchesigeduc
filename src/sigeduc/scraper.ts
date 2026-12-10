@@ -462,8 +462,25 @@ function scrapeNotasPanel(
         const ths = headerCells.length > 0 ? headerCells : Array.from(table.querySelectorAll('tr:first-child th'));
         const activityHeaders = ths.filter((th) => {
           const txt = textOf(th);
-          return !/^Estudante$/i.test(txt) && !/Rec\.\s*da\s*Unidade/i.test(txt) && !/Nota\s*da\s*Unidade/i.test(txt);
+          const colspan = Number(th.getAttribute('colspan') ?? '1');
+          if (colspan > 1) return false;
+          return (
+            Boolean(txt) &&
+            !/^Estudante$/i.test(txt) &&
+            !/^Avalia[cç][oõ]es$/i.test(txt) &&
+            !/Rec\.\s*da\s*Unidade/i.test(txt) &&
+            !/Nota\s*da\s*Unidade/i.test(txt)
+          );
         });
+
+        const avHasEnabled = new Map<string, boolean>();
+        for (const row of dataRows) {
+          const rowAvs = Array.from(row.querySelectorAll('input[id*=":av__"]')) as HTMLInputElement[];
+          for (const inp of rowAvs) {
+            const m = inp.id.match(/:av__(\d+)/);
+            if (m?.[1] && !inp.disabled) avHasEnabled.set(m[1], true);
+          }
+        }
 
         avInputs.forEach((inp, idx) => {
           const idMatch = inp.id.match(/:av__(\d+)/);
@@ -479,7 +496,7 @@ function scrapeNotasPanel(
             idAvaliacao,
             nome: nomeLimpo || `Atividade ${idx + 1}`,
             valorMax,
-            disabled: inp.disabled,
+            disabled: idMatch?.[1] ? !avHasEnabled.get(idMatch[1]) : inp.disabled,
             colIndex: idx,
           });
         });
@@ -632,7 +649,12 @@ function scrapeNaoRealizadasPanel(
     const table = panel.querySelector('table');
     if (table) {
       const ths = Array.from(table.querySelectorAll('thead th, thead tr:first-child th'));
-      const activityHeaders = ths.filter((th) => !/^Estudante$/i.test(textOf(th)));
+      const activityHeaders = ths.filter((th) => {
+        const txt = textOf(th);
+        const colspan = Number(th.getAttribute('colspan') ?? '1');
+        if (colspan > 1) return false;
+        return Boolean(txt) && !/^Estudante$/i.test(txt) && !/^Avalia[cç][oõ]es$/i.test(txt);
+      });
 
       // Descobrir os IDs únicos de avaliação presentes nas colunas de checkbox
       const dataRows = Array.from(table.querySelectorAll('tbody tr'));
@@ -655,7 +677,6 @@ function scrapeNaoRealizadasPanel(
 
       activityHeaders.forEach((th, idx) => {
         const thText = textOf(th);
-        if (/^Avalia[cç][oõ]es$/i.test(thText)) return;
         const valMatch = thText.match(/Valor:\s*([0-9]+[.,]?[0-9]*)/i);
         const valorMax = valMatch ? Number(valMatch[1].replace(',', '.')) : 10;
         const nomeEl = th.querySelector('.nome-avaliacao');

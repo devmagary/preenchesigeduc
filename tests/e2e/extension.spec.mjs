@@ -936,7 +936,7 @@ async function runTests() {
       const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
       const medioSel = sr.getElementById('ps-audit-unit-medio');
       const tecSel = sr.getElementById('ps-audit-unit-tecnico');
-      medioSel.value = '1'; // 1ª Unidade (fechada/disabled -> 0 pendências, OK)
+      medioSel.value = '1'; // 1ª Unidade (fechada/disabled em Notas, mas com checkboxes FV abertos -> 15 em branco, 14 cobertas por FV, 1 pendência real: ENZO/Simulado!)
       medioSel.dispatchEvent(new Event('change', { bubbles: true }));
       tecSel.value = 'all'; // Todas as unidades (1ª Un: 15 em branco cobertas por FV = 0 pend.; 2ª Un: 10 em branco, 6 cobertas por FV, 4 pendências reais)
       tecSel.dispatchEvent(new Event('change', { bubbles: true }));
@@ -973,12 +973,16 @@ async function runTests() {
         turmaCards,
       };
     });
-    assert.equal(auditDom.pendencias, 4, `Deve apontar exatamente 4 pendências reais (obtido: ${auditDom.pendencias})`);
-    assert.equal(auditDom.brancoNotas, 25, 'Deve totalizar 25 células em branco em Notas (15 na 1ª Un + 10 na 2ª Un do Técnico)');
-    assert.equal(auditDom.cobertasFv, 21, 'Deve totalizar 21 células em branco já cobertas por FV (15 + 6)');
+    assert.equal(auditDom.pendencias, 5, `Deve apontar exatamente 5 pendências reais (1 na 1ª Un fechada do Médio + 4 na 2ª Un do Técnico; obtido: ${auditDom.pendencias})`);
+    assert.equal(auditDom.brancoNotas, 40, 'Deve totalizar 40 células sem nota numérica (15 na 1ª Un do Médio + 15 na 1ª Un + 10 na 2ª Un do Técnico)');
+    assert.equal(auditDom.cobertasFv, 35, 'Deve totalizar 35 células cobertas por FV (14 + 15 + 6)');
+    assert.equal(auditDom.fvNaoMarcados, 5, 'Com ícones [?] para notas lançadas, deve contar exatamente 5 checkboxes FV desmarcados');
     assert.equal(auditDom.turmaCards.length, 2);
     assert.equal(auditDom.turmaCards[0].title, 'TURMA-ANUAL-1A');
-    assert.equal(auditDom.turmaCards[0].pill, 'OK');
+    assert.equal(auditDom.turmaCards[0].pill, '1 pendência(s)');
+    assert.equal(auditDom.turmaCards[0].open, true);
+    assert.ok(auditDom.turmaCards[0].text.includes('ENZO FIGUEIREDO SALLES'));
+    assert.ok(auditDom.turmaCards[0].text.includes('Simulado'));
     assert.equal(auditDom.turmaCards[1].title, 'TURMA-SEM-M1');
     assert.equal(auditDom.turmaCards[1].pill, '4 pendência(s)');
     assert.equal(auditDom.turmaCards[1].open, true);
@@ -999,8 +1003,8 @@ async function runTests() {
         })
       );
       const pendingRowsCount = sr.querySelectorAll('.ps-audit-pending-wrap tbody tr').length;
-      const tableWrap = sr.querySelector('.ps-audit-pending-wrap');
-      const tableClipped = tableWrap ? tableWrap.scrollHeight > tableWrap.clientHeight + 2 : false;
+      const tableWraps = Array.from(sr.querySelectorAll('.ps-audit-pending-wrap'));
+      const tableClipped = tableWraps.some((w) => w.scrollHeight > w.clientHeight + 2);
       return {
         bodyOverflowX: body.scrollWidth > body.clientWidth + 1,
         maxTitleClip,
@@ -1010,10 +1014,10 @@ async function runTests() {
     });
     assert.equal(auditLayoutDesktop.bodyOverflowX, false, 'Resumo de auditoria no desktop não pode ter overflow horizontal');
     assert.ok(auditLayoutDesktop.maxTitleClip <= 1, `Título dos cards de auditoria não pode sofrer clipping (clip=${auditLayoutDesktop.maxTitleClip})`);
-    assert.equal(auditLayoutDesktop.pendingRowsCount, 4, 'Todas as 4 linhas pendentes devem estar renderizadas na tabela');
-    assert.equal(auditLayoutDesktop.tableClipped, false, 'As 4 linhas pendentes devem caber sem clipping na tabela');
+    assert.equal(auditLayoutDesktop.pendingRowsCount, 5, 'Todas as 5 linhas pendentes devem estar renderizadas nas tabelas');
+    assert.equal(auditLayoutDesktop.tableClipped, false, 'As linhas pendentes devem caber sem clipping nas tabelas');
 
-    // Rolar suavemente no desktop para enquadrar as 4 pendências e os botões de exportação + Nova Auditoria
+    // Rolar suavemente no desktop para enquadrar as pendências e os botões de exportação + Nova Auditoria
     await page.evaluate(() => {
       const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
       sr.getElementById('ps-audit-reset')?.scrollIntoView({ block: 'end', behavior: 'instant' });
@@ -1031,11 +1035,12 @@ async function runTests() {
     const auditResumoRows = XLSX.utils.sheet_to_json(auditWb.Sheets['Resumo Pendências'], { header: 1 });
     const auditTotalRow = auditResumoRows.find((r) => r[0] === 'TOTAL GERAL');
     assert.ok(auditTotalRow, 'Aba Resumo Pendências deve conter TOTAL GERAL');
-    assert.equal(auditTotalRow[6], 4);
-    assert.equal(auditTotalRow[7], 25);
-    assert.equal(auditTotalRow[8], 21);
+    assert.equal(auditTotalRow[6], 5);
+    assert.equal(auditTotalRow[7], 40);
+    assert.equal(auditTotalRow[8], 35);
     const auditDetRows = XLSX.utils.sheet_to_json(auditWb.Sheets['Detalhamento'], { header: 1 });
-    assert.equal(auditDetRows.length, 5, 'Detalhamento deve conter cabeçalho + 4 linhas pendentes');
+    assert.equal(auditDetRows.length, 6, 'Detalhamento deve conter cabeçalho + 5 linhas pendentes');
+    assert.ok(auditDetRows.some((r) => r[0] === 'TURMA-ANUAL-1A' && r[5] === 'ENZO FIGUEIREDO SALLES' && r[6] === 'Simulado'));
     assert.ok(auditDetRows.some((r) => r[5] === 'DÉBORA ANTUNES LEITE' && r[6] === 'Projeto Final'));
     assert.ok(auditDetRows.some((r) => r[5] === 'ENZO FIGUEIREDO SALLES' && r[6] === 'Prova Semestral'));
 

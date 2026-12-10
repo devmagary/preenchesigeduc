@@ -106,6 +106,10 @@ export function isResultadoFinalUnitLabel(label: string): boolean {
   return /res\.?\s*final|resultado\s*final/i.test(String(label ?? ''));
 }
 
+function isFvCellToken(rawValue: string): boolean {
+  return /^(?:fv|nf|n[aã]o\s*fez|n[aã]o\s*realiz\w*)$/i.test(String(rawValue ?? '').trim());
+}
+
 function extractUnitNumber(label: string): string | null {
   const m = String(label ?? '').match(/(?:^|\b)(\d+)(?:[ªaºo]|\b)/i);
   return m?.[1] ?? null;
@@ -229,11 +233,17 @@ export function auditTurmaNotasVsFv(
     if (nUnit.alunos.length > maxStudents) maxStudents = nUnit.alunos.length;
 
     const unitWarnings: string[] = [];
-    const editableActivities = nUnit.atividades.filter((av) => !av.disabled);
     const fvUnit = findMatchingFvUnit(nUnit.unidade, fvUnits);
-    const fvNaoEncontrado = !fvUnit;
+    const fvHasData = Boolean(fvUnit && (fvUnit.atividades.length > 0 || fvUnit.alunos.length > 0));
+    const fvNaoEncontrado = !fvHasData;
 
-    if (editableActivities.length === 0) {
+    const allActivities = nUnit.atividades;
+    const hasAnyEditableInNotas = allActivities.some((av) => !av.disabled);
+    const hasAnyCheckboxInFv = Boolean(
+      fvUnit?.alunos.some((st) => Object.keys(st.checkedMap).length > 0)
+    );
+
+    if (allActivities.length === 0 || (!hasAnyEditableInNotas && !hasAnyCheckboxInFv)) {
       unitResults.push({
         unidade: nUnit.unidade,
         atividadesEditaveis: 0,
@@ -256,7 +266,7 @@ export function auditTurmaNotasVsFv(
     }
 
     const notasIdx = buildUniqueStudentIndex(nUnit.alunos);
-    const fvIdx = fvUnit
+    const fvIdx = fvHasData && fvUnit
       ? buildUniqueStudentIndex(fvUnit.alunos)
       : { byNorm: new Map<string, AuditFvStudentSnapshot>(), duplicates: new Set<string>() };
 
@@ -272,7 +282,7 @@ export function auditTurmaNotasVsFv(
     }
 
     const fvNameCounts = new Map<string, number>();
-    if (fvUnit) {
+    if (fvHasData && fvUnit) {
       for (const fa of fvUnit.atividades) {
         const nm = normalizeName(fa.nome);
         if (nm) fvNameCounts.set(nm, (fvNameCounts.get(nm) ?? 0) + 1);
@@ -280,13 +290,17 @@ export function auditTurmaNotasVsFv(
     }
 
     const activityFvIdMap = new Map<string, string | null>();
-    for (const av of editableActivities) {
-      const fvAvId = resolveFvActivityId(av, fvUnit, fvNameCounts);
+    const auditableActivities = allActivities.filter((av) => {
+      const fvAvId = fvHasData ? resolveFvActivityId(av, fvUnit, fvNameCounts) : null;
       activityFvIdMap.set(av.idAvaliacao, fvAvId);
-      if (fvUnit && !fvAvId) {
+      const hasFvForAv = Boolean(
+        fvAvId && fvUnit?.alunos.some((st) => Object.prototype.hasOwnProperty.call(st.checkedMap, fvAvId))
+      );
+      if (fvHasData && !av.disabled && !fvAvId) {
         unitWarnings.push(`${nUnit.unidade}: atividade "${av.nome}" não encontrada na tela de FV.`);
       }
-    }
+      return !av.disabled || hasFvForAv;
+    });
 
     let celulasEditaveisAvaliadas = 0;
     let celulasEmBrancoNotas = 0;
@@ -302,27 +316,42 @@ export function auditTurmaNotasVsFv(
 
       const fvAmbiguous = fvIdx.duplicates.has(normName);
       const fvStudent = fvAmbiguous ? undefined : fvIdx.byNorm.get(normName);
-      if (fvUnit && !fvAmbiguous && !fvStudent) {
+      if (fvHasData && !fvAmbiguous && !fvStudent) {
         missingFvStudents += 1;
       }
 
       const displayStudent = cleanDisplayName(st.nome);
 
-      for (const av of editableActivities) {
-        if (st.disabledMap[av.idAvaliacao]) continue;
+      for (const av of auditableActivities) {
+        const notasDisabled = av.disabled || Boolean(st.disabledMap[av.idAvaliacao]);
+        const fvAvId = activityFvIdMap.get(av.idAvaliacao) ?? null;
+        const hasFvCheckbox = Boolean(
+          fvStudent && fvAvId && Object.prototype.hasOwnProperty.call(fvStudent.checkedMap, fvAvId)
+        );
+        const fvDisabled = Boolean(fvStudent && fvAvId && fvStudent.disabledMap?.[fvAvId]);
+
+        // No SIGEduc real, unidades já encerradas em Lançar Resultados (notasDisabled=true) podem continuar
+        // com checkboxes editáveis abertos em Verificar Avaliações não realizadas (FV).
+        const cellAuditable = !notasDisabled || (hasFvCheckbox && !fvDisabled);
+        if (!cellAuditable) continue;
+
         celulasEditaveisAvaliadas += 1;
 
         const rawGrade = String(st.notasAtividades[av.idAvaliacao] ?? '').trim();
-        const hasGrade = rawGrade !== '';
+        const isFvInNotas = isFvCellToken(rawGrade);
+        const hasNumericGrade = rawGrade !== '' && !isFvInNotas;
 
-        const fvAvId = activityFvIdMap.get(av.idAvaliacao) ?? null;
-        const fvChecked = Boolean(fvStudent && fvAvId && fvStudent.checkedMap[fvAvId]);
+        const fvChecked = hasFvCheckbox
+          ? Boolean(fvStudent!.checkedMap[fvAvId!])
+          : isFvInNotas;
 
-        if (!fvChecked) {
+        if (hasFvCheckbox && !fvChecked) {
+          fvNaoMarcadosTotal += 1;
+        } else if (!fvHasData && !fvChecked) {
           fvNaoMarcadosTotal += 1;
         }
 
-        if (!hasGrade) {
+        if (!hasNumericGrade) {
           celulasEmBrancoNotas += 1;
           if (fvChecked) {
             fvMarcadosEmBrancoNotas += 1;
@@ -355,7 +384,7 @@ export function auditTurmaNotasVsFv(
     turmaWarnings.push(...unitWarnings);
     unitResults.push({
       unidade: nUnit.unidade,
-      atividadesEditaveis: editableActivities.length,
+      atividadesEditaveis: auditableActivities.length,
       celulasEditaveisAvaliadas,
       celulasEmBrancoNotas,
       fvMarcadosEmBrancoNotas,

@@ -462,7 +462,21 @@ export function findPortalFvDirectLink(doc: Document, turma: ScrapedTurma): HTML
 export function triggerPortalFvMenu(doc: Document): boolean {
   const targetMethod = 'buscaTurmaComponenteMBean.iniciarBuscaTurmaInformarAvaliacoesNaoRealizadas';
 
-  // 1. Link direto ou onclick explícito (ex.: link de menu simples)
+  // 1. Item renderizado nativamente pelo Tomahawk JSCookMenu no SIGEduc-BA real (cmItemMouseUp)
+  const menuItems = Array.from(doc.querySelectorAll('td.ThemeOfficeMenuItemText, tr[onmouseup*="cmItemMouseUp"]'));
+  const fvItem = menuItems.find((el) =>
+    /verificar\s+avalia[cç][oõ]es\s+n[aã]o\s+realizadas/i.test(el.textContent ?? '')
+  ) as HTMLElement | undefined;
+  if (fvItem) {
+    const targetRow = (fvItem.closest('tr') ?? fvItem) as HTMLElement;
+    const evtInit: MouseEventInit = { bubbles: true, cancelable: true, button: 0 };
+    targetRow.dispatchEvent(new MouseEvent('mouseover', evtInit));
+    targetRow.dispatchEvent(new MouseEvent('mousedown', evtInit));
+    targetRow.dispatchEvent(new MouseEvent('mouseup', evtInit));
+    return true;
+  }
+
+  // 2. Link direto ou onclick explícito (ex.: link de menu simples)
   const directLink = Array.from(doc.querySelectorAll('a')).find((a) => {
     const onclick = a.getAttribute('onclick') ?? '';
     const href = a.getAttribute('href') ?? '';
@@ -473,7 +487,7 @@ export function triggerPortalFvMenu(doc: Document): boolean {
     return true;
   }
 
-  // 2. Formulário Tomahawk JSCookMenu (padrão real do SIGEduc-BA em docente.jsf)
+  // 3. Fallback via formulário Tomahawk JSCookMenu (input[name="jscook_action"] + script)
   const jscookInput = doc.querySelector('input[name="jscook_action"]') as HTMLInputElement | null;
   const menuForm = jscookInput?.closest('form') as HTMLFormElement | null;
   if (jscookInput && menuForm) {
@@ -490,18 +504,6 @@ export function triggerPortalFvMenu(doc: Document): boolean {
     }
     jscookInput.value = actionToken;
     menuForm.submit();
-    return true;
-  }
-
-  // 3. Fallback por item renderizado do JSCookMenu
-  const menuItems = Array.from(doc.querySelectorAll('td.ThemeOfficeMenuItemText, tr[onmouseup*="cmItemMouseUp"]'));
-  const fvItem = menuItems.find((el) =>
-    /verificar\s+avalia[cç][oõ]es\s+n[aã]o\s+realizadas/i.test(el.textContent ?? '')
-  ) as HTMLElement | undefined;
-  if (fvItem) {
-    const targetRow = (fvItem.closest('tr') ?? fvItem) as HTMLElement;
-    targetRow.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
-    targetRow.click();
     return true;
   }
 
