@@ -65,8 +65,25 @@ export interface BatchExtractState {
   warnings: string[];
   errors: string[];
   autoDownloaded: boolean;
+  resultShown?: boolean;
   startedAt: number;
   docente: string;
+}
+
+export function isBatchExtractActivePhase(phase: BatchPhase): boolean {
+  return (
+    phase === 'going_notas' ||
+    phase === 'collecting_notas' ||
+    phase === 'going_freq' ||
+    phase === 'collecting_freq'
+  );
+}
+
+export function isScreenExpectedForBatchExtractPhase(phase: BatchPhase, screen: string): boolean {
+  if (phase === 'going_notas' || phase === 'going_freq') return screen === 'portal_docente';
+  if (phase === 'collecting_notas') return screen === 'lancar_notas';
+  if (phase === 'collecting_freq') return screen === 'lancar_frequencia';
+  return false;
 }
 
 export function saveBatchExtractState(state: BatchExtractState | null): void {
@@ -306,8 +323,27 @@ export interface BatchAuditState {
   warnings: string[];
   errors: string[];
   buscaSubmittedForIndex: number;
+  resultShown?: boolean;
   startedAt: number;
   docente: string;
+}
+
+export function isBatchAuditActivePhase(phase: BatchAuditPhase): boolean {
+  return (
+    phase === 'going_notas' ||
+    phase === 'collecting_notas' ||
+    phase === 'going_fv_menu' ||
+    phase === 'selecting_fv_turma' ||
+    phase === 'collecting_fv'
+  );
+}
+
+export function isScreenExpectedForBatchAuditPhase(phase: BatchAuditPhase, screen: string): boolean {
+  if (phase === 'going_notas' || phase === 'going_fv_menu') return screen === 'portal_docente';
+  if (phase === 'collecting_notas') return screen === 'lancar_notas';
+  if (phase === 'selecting_fv_turma') return screen === 'busca_turma';
+  if (phase === 'collecting_fv') return screen === 'avaliacoes_nao_realizadas';
+  return false;
 }
 
 export function resolveAuditTurmaUnitChoice(
@@ -468,8 +504,15 @@ export function triggerPortalFvMenu(doc: Document): boolean {
     /verificar\s+avalia[cç][oõ]es\s+n[aã]o\s+realizadas/i.test(el.textContent ?? '')
   ) as HTMLElement | undefined;
   if (fvItem) {
-    const targetRow = (fvItem.closest('tr') ?? fvItem) as HTMLElement;
     const evtInit: MouseEventInit = { bubbles: true, cancelable: true, button: 0 };
+    // Disparar mouseover no item pai "Notas" primeiro para o JSCookMenu inicializar o submenu
+    const notasParent = Array.from(doc.querySelectorAll('td.ThemeOfficeMainItem')).find((td) =>
+      /\bnotas\b/i.test(td.textContent ?? '')
+    ) as HTMLElement | undefined;
+    if (notasParent) {
+      notasParent.dispatchEvent(new MouseEvent('mouseover', evtInit));
+    }
+    const targetRow = (fvItem.closest('tr') ?? fvItem) as HTMLElement;
     targetRow.dispatchEvent(new MouseEvent('mouseover', evtInit));
     targetRow.dispatchEvent(new MouseEvent('mousedown', evtInit));
     targetRow.dispatchEvent(new MouseEvent('mouseup', evtInit));

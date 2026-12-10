@@ -10,6 +10,12 @@ import {
   type AuditNotasUnitSnapshot,
   type AuditTurmaMeta,
 } from '../../src/core/audit-pendencias';
+import {
+  isBatchAuditActivePhase,
+  isBatchExtractActivePhase,
+  isScreenExpectedForBatchAuditPhase,
+  isScreenExpectedForBatchExtractPhase,
+} from '../../src/sigeduc/batch-extract';
 
 const baseMeta: AuditTurmaMeta = {
   idTurmaComponente: '900002',
@@ -274,5 +280,21 @@ describe('Auditoria de Pendências Notas × FV (P1 #8)', () => {
     const csvOkOnly = exportAuditToCsv([rOk]);
     expect(csvOkOnly).toContain('TURMA-OK');
     expect(csvOkOnly).toContain('TOTAL GERAL');
+  });
+
+  it('valida telas esperadas por fase ativa para evitar reabertura indevida ao navegar manualmente', () => {
+    expect(isBatchAuditActivePhase('collecting_fv')).toBe(true);
+    expect(isBatchAuditActivePhase('completed')).toBe(false);
+    expect(isBatchAuditActivePhase('cancelled')).toBe(false);
+    expect(isScreenExpectedForBatchAuditPhase('selecting_fv_turma', 'busca_turma')).toBe(true);
+    expect(isScreenExpectedForBatchAuditPhase('selecting_fv_turma', 'avaliacoes_nao_realizadas')).toBe(false);
+    expect(isScreenExpectedForBatchAuditPhase('collecting_fv', 'avaliacoes_nao_realizadas')).toBe(true);
+    expect(isScreenExpectedForBatchAuditPhase('collecting_fv', 'lancar_notas')).toBe(false);
+
+    expect(isBatchExtractActivePhase('collecting_notas')).toBe(true);
+    expect(isBatchExtractActivePhase('completed')).toBe(false);
+    expect(isScreenExpectedForBatchExtractPhase('collecting_notas', 'lancar_notas')).toBe(true);
+    expect(isScreenExpectedForBatchExtractPhase('collecting_notas', 'portal_docente')).toBe(false);
+    expect(isScreenExpectedForBatchExtractPhase('collecting_freq', 'lancar_frequencia')).toBe(true);
   });
 });

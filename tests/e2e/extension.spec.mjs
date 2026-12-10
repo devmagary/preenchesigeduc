@@ -1082,11 +1082,47 @@ async function runTests() {
     assert.equal(auditMobileLayout.hasOuterHScroll, false, 'Não deve haver barra horizontal externa no mobile');
     await page.screenshot({ path: path.join(evidenciasDir, 'auditoria_pendencias_mobile.png') });
 
-    // Limpar estado da auditoria e restaurar viewport desktop antes do próximo cenário
+    // Regressão: após a auditoria concluída já exibida, trocar de página NÃO deve reabrir o painel sozinho
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto(`${srv.baseUrl}/sigeduc/diario_classe/lancar_notas/form_estudantes_realizacoes_avaliacoes_unidade.jsf`);
+    await page.waitForSelector('#preenche-sigeduc-host', { state: 'attached' });
+    const drawerAfterFvNav = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host')?.shadowRoot;
+      return Boolean(sr?.getElementById('ps-drawer')?.classList.contains('open'));
+    });
+    assert.equal(drawerAfterFvNav, false, 'Painel não deve abrir sozinho ao navegar para FV após auditoria concluída');
+
+    await page.goto(`${srv.baseUrl}/sigeduc/diario_classe/lancar_notas/form_estudantes_notas_avaliacoes_unidade.jsf`);
+    await page.waitForSelector('#preenche-sigeduc-host', { state: 'attached' });
+    const drawerAfterNotasNav = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host')?.shadowRoot;
+      return {
+        isOpen: Boolean(sr?.getElementById('ps-drawer')?.classList.contains('open')),
+        activeTab: sr?.querySelector('.ps-tab.active')?.getAttribute('data-tab') ?? '',
+      };
+    });
+    assert.equal(drawerAfterNotasNav.isOpen, false, 'Painel não deve abrir sozinho ao navegar para Notas após auditoria concluída');
+    assert.equal(drawerAfterNotasNav.activeTab, 'notas', 'Aba padrão em Lançar Resultados deve continuar sendo Notas');
+
+    await page.goto(`${srv.baseUrl}/sigeduc/portais/docente/docente.jsf`);
+    await page.waitForSelector('#preenche-sigeduc-host', { state: 'attached' });
+    const drawerBackPortal = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host')?.shadowRoot;
+      return Boolean(sr?.getElementById('ps-drawer')?.classList.contains('open'));
+    });
+    assert.equal(drawerBackPortal, false, 'Painel não deve reabrir sozinho ao voltar ao Portal Docente após já ter exibido o relatório');
+
+    // Reabrir manualmente no Portal Docente deve preservar o relatório até clicar em Nova Auditoria
+    await openPanel(page);
+    const hasPreservedSummary = await page.evaluate(() =>
+      Boolean(document.getElementById('preenche-sigeduc-host')?.shadowRoot?.getElementById('ps-audit-summary'))
+    );
+    assert.equal(hasPreservedSummary, true, 'Relatório da auditoria deve continuar disponível ao reabrir o painel manualmente no Portal Docente');
+
+    // Limpar estado da auditoria antes do próximo cenário
     await page.evaluate(() => {
       document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-audit-reset').click();
     });
-    await page.setViewportSize({ width: 1280, height: 720 });
 
     // 4. Mobile Android viewport (390x844) verificando responsividade e ausência de overflow horizontal
     console.log('[E2E] 4. Testando Viewport Mobile Android (390x844)...');

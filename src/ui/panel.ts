@@ -41,6 +41,10 @@ import {
   findBuscaTurmaSubmitButton,
   findPortalActionLink,
   findPortalFvDirectLink,
+  isBatchAuditActivePhase,
+  isBatchExtractActivePhase,
+  isScreenExpectedForBatchAuditPhase,
+  isScreenExpectedForBatchExtractPhase,
   loadBatchAuditState,
   loadBatchExtractState,
   navigateBackToPortal,
@@ -303,25 +307,56 @@ export class PreenchePanelController {
     this.batchState = state;
     this.cetepMode = state.options.mode;
     this.cetepMinGrade = state.options.minPassingGrade;
-    this.activeTab = 'extrair';
-    this.isOpen = true;
 
-    const isActive =
-      state.phase === 'going_notas' ||
-      state.phase === 'collecting_notas' ||
-      state.phase === 'going_freq' ||
-      state.phase === 'collecting_freq';
+    const isActive = isBatchExtractActivePhase(state.phase);
 
     if (this.detection.sessionExpired && isActive) {
       state.phase = 'error';
+      state.resultShown = true;
       state.errors.push('Sessão do SIGEduc expirada durante a extração em lote. Faça login e baixe os dados parciais se houver.');
       saveBatchExtractState(state);
+      this.activeTab = 'extrair';
+      this.isOpen = true;
       return;
     }
 
-    this.refreshContext();
+    // Se estava em lote ativo mas o usuário navegou manualmente para outra tela inesperada,
+    // interromper o lote em vez de reabrir o painel em toda troca de página.
+    if (isActive && !isScreenExpectedForBatchExtractPhase(state.phase, this.detection.screen)) {
+      if (state.results.filter(Boolean).length > 0) {
+        state.phase = 'cancelled';
+        state.resultShown = true;
+        saveBatchExtractState(state);
+      } else {
+        clearBatchExtractState();
+        this.batchState = null;
+      }
+      return;
+    }
 
-    if (state.phase === 'completed') {
+    if (isActive) {
+      this.activeTab = 'extrair';
+      this.isOpen = true;
+      this.refreshContext();
+      if (this.batchTimer !== null) window.clearTimeout(this.batchTimer);
+      this.batchTimer = window.setTimeout(() => {
+        void this.stepBatchExtraction();
+      }, 180);
+      return;
+    }
+
+    // Estado finalizado (completed / cancelled / error): abrir automaticamente UMA única vez
+    // ao retornar ao Portal do Docente; nas próximas navegações manter fechado.
+    const shouldPresentOnce = this.detection.screen === 'portal_docente' && !state.resultShown;
+    if (shouldPresentOnce) {
+      state.resultShown = true;
+      saveBatchExtractState(state);
+      this.activeTab = 'extrair';
+      this.isOpen = true;
+      this.refreshContext();
+    }
+
+    if (state.phase === 'completed' && this.detection.screen === 'portal_docente') {
       if (!state.autoDownloaded && state.results.length > 0) {
         state.autoDownloaded = true;
         saveBatchExtractState(state);
@@ -329,14 +364,6 @@ export class PreenchePanelController {
           this.triggerCetepDownload(state.results, 'consolidado_cetep_sigeduc.xlsx');
         }, 120);
       }
-      return;
-    }
-
-    if (isActive) {
-      if (this.batchTimer !== null) window.clearTimeout(this.batchTimer);
-      this.batchTimer = window.setTimeout(() => {
-        void this.stepBatchExtraction();
-      }, 180);
     }
   }
 
@@ -453,33 +480,59 @@ export class PreenchePanelController {
     if (!state) return;
 
     this.auditState = state;
-    this.portalBatchMode = 'audit';
-    this.activeTab = 'extrair';
-    this.isOpen = true;
 
-    const isActive =
-      state.phase === 'going_notas' ||
-      state.phase === 'collecting_notas' ||
-      state.phase === 'going_fv_menu' ||
-      state.phase === 'selecting_fv_turma' ||
-      state.phase === 'collecting_fv';
+    const isActive = isBatchAuditActivePhase(state.phase);
 
     if (this.detection.sessionExpired && isActive) {
       state.phase = 'error';
+      state.resultShown = true;
       state.errors.push(
         'Sessão do SIGEduc expirada durante a auditoria em lote. Faça login novamente e exporte os resultados parciais se houver.'
       );
       saveBatchAuditState(state);
+      this.portalBatchMode = 'audit';
+      this.activeTab = 'extrair';
+      this.isOpen = true;
       return;
     }
 
-    this.refreshContext();
+    // Se estava em auditoria ativa mas o usuário navegou manualmente para uma tela fora do fluxo,
+    // interromper o modo automático para não reabrir o painel a cada troca de página.
+    if (isActive && !isScreenExpectedForBatchAuditPhase(state.phase, this.detection.screen)) {
+      if (state.results.filter(Boolean).length > 0) {
+        state.phase = 'cancelled';
+        state.resultShown = true;
+        saveBatchAuditState(state);
+      } else {
+        clearBatchAuditState();
+        this.auditState = null;
+      }
+      return;
+    }
 
     if (isActive) {
+      this.portalBatchMode = 'audit';
+      this.activeTab = 'extrair';
+      this.isOpen = true;
+      this.refreshContext();
       if (this.auditTimer !== null) window.clearTimeout(this.auditTimer);
       this.auditTimer = window.setTimeout(() => {
         void this.stepBatchAudit();
       }, 180);
+      return;
+    }
+
+    // Estado finalizado (completed / cancelled / error): abrir automaticamente UMA única vez
+    // ao retornar ao Portal do Docente; nas próximas navegações manter fechado.
+    if (this.detection.screen === 'portal_docente') {
+      this.portalBatchMode = 'audit';
+      if (!state.resultShown) {
+        state.resultShown = true;
+        saveBatchAuditState(state);
+        this.activeTab = 'extrair';
+        this.isOpen = true;
+        this.refreshContext();
+      }
     }
   }
 
@@ -688,6 +741,15 @@ export class PreenchePanelController {
   public close(): void {
     this.isOpen = false;
     this.syncPageScrollLock();
+    // Garantir que relatórios finalizados não reabram o painel sozinhos em futuras páginas
+    if (this.batchState && !isBatchExtractActivePhase(this.batchState.phase) && !this.batchState.resultShown) {
+      this.batchState.resultShown = true;
+      saveBatchExtractState(this.batchState);
+    }
+    if (this.auditState && !isBatchAuditActivePhase(this.auditState.phase) && !this.auditState.resultShown) {
+      this.auditState.resultShown = true;
+      saveBatchAuditState(this.auditState);
+    }
     // Zerar senhas da RAM ao fechar o painel
     this.notasRamPassword = '';
     this.freqRamPassword = '';
@@ -1724,7 +1786,11 @@ export class PreenchePanelController {
            ${detectedInner}
          </section>`;
 
-    const cetepOrBatchCard = this.auditState ? this.renderAuditCard() : this.renderCetepAndBatchCard();
+    const showAuditCard = Boolean(
+      this.auditState &&
+        (this.scraped.kind === 'portal_docente' || isBatchAuditActivePhase(this.auditState.phase))
+    );
+    const cetepOrBatchCard = showAuditCard ? this.renderAuditCard() : this.renderCetepAndBatchCard();
     return hasBatchPriority ? `${cetepOrBatchCard}${detectedCard}` : `${detectedCard}${cetepOrBatchCard}`;
   }
 
@@ -2697,6 +2763,7 @@ export class PreenchePanelController {
         warnings: [],
         errors: [],
         autoDownloaded: false,
+        resultShown: false,
         startedAt: Date.now(),
         docente: this.scraped.docente,
       };
@@ -2729,6 +2796,7 @@ export class PreenchePanelController {
         warnings: [],
         errors: [],
         buscaSubmittedForIndex: -1,
+        resultShown: false,
         startedAt: Date.now(),
         docente: this.scraped.docente,
       };
@@ -2746,6 +2814,7 @@ export class PreenchePanelController {
       const st = loadBatchAuditState() ?? this.auditState;
       if (st) {
         st.phase = 'cancelled';
+        st.resultShown = true;
         saveBatchAuditState(st);
         this.auditState = st;
       }
@@ -2788,6 +2857,7 @@ export class PreenchePanelController {
       const st = loadBatchExtractState() ?? this.batchState;
       if (st) {
         st.phase = 'cancelled';
+        st.resultShown = true;
         saveBatchExtractState(st);
         this.batchState = st;
       }
