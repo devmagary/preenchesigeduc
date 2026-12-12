@@ -426,14 +426,65 @@ async function runTests() {
     await page.goto(`${srv.baseUrl}/sigeduc/diario_classe/frequencia_aluno/form.jsf`);
     await openPanel(page);
 
-    // Exportar modelo de frequência para evidência
+    // Exportar modelo de frequência para evidência — validar preset padrão "Apenas não preenchidas", "Todas" e "Personalizada"
     await page.evaluate(() => {
       document.getElementById('preenche-sigeduc-host').shadowRoot.querySelector('[data-tab="extrair"]').click();
     });
+    const expFreqDefaults = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const preset = sr.getElementById('ps-exp-freq-preset')?.value ?? '';
+      const ths = Array.from(sr.querySelectorAll('.ps-table thead th')).map((th) => th.textContent.trim());
+      return { preset, ths };
+    });
+    assert.equal(expFreqDefaults.preset, 'unfilled', 'Modelo de frequência deve abrir por padrão em Apenas não preenchidas');
+    assert.deepEqual(
+      expFreqDefaults.ths,
+      ['Matrícula', 'Nome', '12/08/2026', '19/08/2026', 'Observação'],
+      'Preset não preenchidas deve excluir 05/08/2026 (lançada) e manter 12/08 e 19/08'
+    );
+
     await captureDownload(
       page,
       () => page.evaluate(() => document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-exp-xlsx').click()),
       path.join(evidenciasDir, 'modelo_frequencia.xlsx')
+    );
+
+    // Alternar para "Todas as datas válidas" e validar inclusão de 05/08/2026
+    const expFreqAllThs = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const sel = sr.getElementById('ps-exp-freq-preset');
+      sel.value = 'all';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      return Array.from(sr.querySelectorAll('.ps-table thead th')).map((th) => th.textContent.trim());
+    });
+    assert.deepEqual(
+      expFreqAllThs,
+      ['Matrícula', 'Nome', '05/08/2026', '12/08/2026', '19/08/2026', 'Observação'],
+      'Preset Todas deve incluir todas as datas letivas válidas da turma'
+    );
+
+    // Alternar para escolha manual e selecionar apenas 05/08 e 19/08
+    const expFreqCustomThs = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const sel = sr.getElementById('ps-exp-freq-preset');
+      sel.value = 'custom';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      const cb05 = sr.querySelector('.ps-exp-freq-date-cb[value="05/08/2026"]');
+      if (cb05 && !cb05.checked) {
+        cb05.checked = true;
+        cb05.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      const cb12 = sr.querySelector('.ps-exp-freq-date-cb[value="12/08/2026"]');
+      if (cb12 && cb12.checked) {
+        cb12.checked = false;
+        cb12.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return Array.from(sr.querySelectorAll('.ps-table thead th')).map((th) => th.textContent.trim());
+    });
+    assert.deepEqual(
+      expFreqCustomThs,
+      ['Matrícula', 'Nome', '05/08/2026', '19/08/2026', 'Observação'],
+      'Escolha manual deve refletir exatamente as datas marcadas na prévia e na exportação'
     );
 
     // Voltar para aba Frequência e testar colagem Ctrl+V mesmo com bloqueio no document

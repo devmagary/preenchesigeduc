@@ -97,7 +97,9 @@ import {
 } from '../sigeduc/filler-notas';
 import {
   buildExportBundle,
+  isCalendarDateFilled,
   pickUnitFromScrapedList,
+  resolveFrequenciaExportDates,
   scrapeAvaliacoesNaoRealizadas,
   scrapeAvaliacoesNaoRealizadasAllUnits,
   scrapeGerenciarAvaliacoes,
@@ -105,6 +107,8 @@ import {
   scrapeLancarNotas,
   scrapeLancarNotasAllUnits,
   scrapePortalDocente,
+  type BuildExportBundleOptions,
+  type FreqExportDatePreset,
   type ScrapedFrequenciaScreen,
   type ScrapedNaoRealizadasScreen,
   type ScrapedNotasScreen,
@@ -230,6 +234,11 @@ export class PreenchePanelController {
   private auditTurmaUnitOverrides: Record<string, AuditUnitChoice> = {};
   private auditState: BatchAuditState | null = null;
   private auditTimer: number | null = null;
+
+  // Opções de extração de datas no Modelo de Frequência
+  private expFreqDatePreset: FreqExportDatePreset = 'unfilled';
+  private expFreqCustomDates: Set<string> = new Set();
+  private expFreqDatesInitialized = false;
 
   constructor(private doc: Document) {
     this.host = doc.createElement('div');
@@ -2262,6 +2271,21 @@ export class PreenchePanelController {
     `;
   }
 
+  private getCurrentExportOptions(): BuildExportBundleOptions {
+    return {
+      freqDatePreset: this.expFreqDatePreset,
+      freqSelectedDates: Array.from(this.expFreqCustomDates),
+    };
+  }
+
+  private initFreqExportDatesIfNeeded(scr: ScrapedFrequenciaScreen): void {
+    if (this.expFreqDatesInitialized) return;
+    const unfilled = scr.datasDisponiveis.filter((d) => !isCalendarDateFilled(d)).map((d) => d.display);
+    const seed = unfilled.length > 0 ? unfilled : scr.datasDisponiveis.map((d) => d.display);
+    this.expFreqCustomDates = new Set(seed);
+    this.expFreqDatesInitialized = true;
+  }
+
   private renderExtrairTab(): string {
     if (!this.scraped) {
       if (this.auditState) return this.renderAuditCard();
@@ -2277,7 +2301,71 @@ export class PreenchePanelController {
       `;
     }
 
-    const bundle = buildExportBundle(this.scraped);
+    let freqExportControlsHtml = '';
+    if (this.scraped.kind === 'lancar_frequencia') {
+      const scrFreq = this.scraped;
+      this.initFreqExportDatesIfNeeded(scrFreq);
+      const allDates = scrFreq.datasDisponiveis;
+      const unfilledDates = allDates.filter((d) => !isCalendarDateFilled(d));
+      const filledCount = allDates.length - unfilledDates.length;
+      const activeCols = resolveFrequenciaExportDates(scrFreq, this.getCurrentExportOptions());
+
+      const customDatesHtml =
+        this.expFreqDatePreset === 'custom'
+          ? `
+            <div class="ps-row" style="gap:6px;">
+              <button class="ps-btn ps-btn-secondary" id="ps-exp-freq-pick-unfilled" type="button" style="flex:1;padding:4px 8px;min-height:30px;font-size:0.78em;">Só pendentes</button>
+              <button class="ps-btn ps-btn-secondary" id="ps-exp-freq-pick-all" type="button" style="flex:1;padding:4px 8px;min-height:30px;font-size:0.78em;">Todas</button>
+              <button class="ps-btn ps-btn-secondary" id="ps-exp-freq-pick-none" type="button" style="flex:1;padding:4px 8px;min-height:30px;font-size:0.78em;">Limpar</button>
+            </div>
+            <div style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;padding:4px 2px;">
+              ${allDates
+                .map((d) => {
+                  const isFilled = isCalendarDateFilled(d);
+                  const checked = this.expFreqCustomDates.has(d.display);
+                  return `
+                    <label class="ps-check-row">
+                      <input type="checkbox" class="ps-exp-freq-date-cb" value="${escapeHtml(d.display)}" ${checked ? 'checked' : ''} />
+                      <span>${escapeHtml(d.display)}</span>
+                      <span class="ps-pill ${isFilled ? 'warn' : 'ok'}">${isFilled ? 'Lançada' : 'Pendente'}</span>
+                    </label>
+                  `;
+                })
+                .join('')}
+            </div>
+          `
+          : '';
+
+      const noStudentsWarn =
+        scrFreq.alunos.length === 0
+          ? `<div class="ps-banner warn">Clique em qualquer data do calendário no SIGEduc para carregar a lista de estudantes antes de baixar o modelo.</div>`
+          : '';
+      const allFilledHint =
+        this.expFreqDatePreset === 'unfilled' && allDates.length > 0 && unfilledDates.length === 0
+          ? `<div class="ps-muted">Todas as datas letivas já constam como lançadas; o modelo incluirá todas as datas válidas.</div>`
+          : '';
+
+      freqExportControlsHtml = `
+        <div id="ps-exp-freq-dates-box" style="display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--ps-border);border-radius:10px;background:var(--ps-bg-soft);">
+          <div class="ps-field">
+            <label class="ps-label" for="ps-exp-freq-preset">Datas na planilha modelo</label>
+            <select class="ps-select" id="ps-exp-freq-preset">
+              <option value="unfilled" ${this.expFreqDatePreset === 'unfilled' ? 'selected' : ''}>Apenas não preenchidas (${unfilledDates.length})</option>
+              <option value="all" ${this.expFreqDatePreset === 'all' ? 'selected' : ''}>Todas as datas válidas da turma (${allDates.length})</option>
+              <option value="custom" ${this.expFreqDatePreset === 'custom' ? 'selected' : ''}>Escolher datas manualmente (${this.expFreqCustomDates.size})</option>
+            </select>
+          </div>
+          <div class="ps-muted">
+            Calendário: <strong>${unfilledDates.length}</strong> não preenchida(s) • <strong>${filledCount}</strong> já lançada(s) • <strong>${activeCols.length}</strong> coluna(s) de data no modelo.
+          </div>
+          ${allFilledHint}
+          ${customDatesHtml}
+          ${noStudentsWarn}
+        </div>
+      `;
+    }
+
+    const bundle = buildExportBundle(this.scraped, this.getCurrentExportOptions());
     const previewRows = bundle.rows.slice(0, 8);
     const ths = bundle.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('');
     const trs = previewRows
@@ -2305,6 +2393,7 @@ export class PreenchePanelController {
         <strong>${escapeHtml(this.detection.label)}</strong><br/>
         Total de registros extraídos: <strong>${bundle.rows.length}</strong>
       </div>
+      ${freqExportControlsHtml}
       ${
         collapseTableMobile
           ? `<details class="ps-details" style="margin:2px 0;">
@@ -3197,16 +3286,52 @@ export class PreenchePanelController {
     });
 
     // --- EXTRAIR (SCRAPING) EVENTS ---
-    const syncFreshNotasOnExport = () => {
+    const syncFreshScreenOnExport = () => {
       if (this.scraped?.kind === 'lancar_notas') {
         this.scraped = scrapeLancarNotas(this.doc);
+      } else if (this.scraped?.kind === 'lancar_frequencia') {
+        this.scraped = scrapeLancarFrequencia(this.doc);
       }
     };
 
+    q<HTMLSelectElement>('ps-exp-freq-preset')?.addEventListener('change', (ev) => {
+      const val = (ev.target as HTMLSelectElement).value;
+      this.expFreqDatePreset = val === 'all' || val === 'custom' ? val : 'unfilled';
+      this.render();
+    });
+
+    q<HTMLButtonElement>('ps-exp-freq-pick-unfilled')?.addEventListener('click', () => {
+      if (this.scraped?.kind !== 'lancar_frequencia') return;
+      this.expFreqCustomDates = new Set(
+        this.scraped.datasDisponiveis.filter((d) => !isCalendarDateFilled(d)).map((d) => d.display)
+      );
+      this.render();
+    });
+
+    q<HTMLButtonElement>('ps-exp-freq-pick-all')?.addEventListener('click', () => {
+      if (this.scraped?.kind !== 'lancar_frequencia') return;
+      this.expFreqCustomDates = new Set(this.scraped.datasDisponiveis.map((d) => d.display));
+      this.render();
+    });
+
+    q<HTMLButtonElement>('ps-exp-freq-pick-none')?.addEventListener('click', () => {
+      this.expFreqCustomDates.clear();
+      this.render();
+    });
+
+    for (const cb of Array.from(this.shadow.querySelectorAll('.ps-exp-freq-date-cb'))) {
+      cb.addEventListener('change', (ev) => {
+        const el = ev.target as HTMLInputElement;
+        if (el.checked) this.expFreqCustomDates.add(el.value);
+        else this.expFreqCustomDates.delete(el.value);
+        this.render();
+      });
+    }
+
     q<HTMLButtonElement>('ps-exp-xlsx')?.addEventListener('click', () => {
-      syncFreshNotasOnExport();
+      syncFreshScreenOnExport();
       if (!this.scraped) return;
-      const bundle = buildExportBundle(this.scraped);
+      const bundle = buildExportBundle(this.scraped, this.getCurrentExportOptions());
       const buf = exportToXlsxBuffer(bundle.sheets);
       downloadBlob(
         new Blob([buf.slice().buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
@@ -3215,17 +3340,17 @@ export class PreenchePanelController {
     });
 
     q<HTMLButtonElement>('ps-exp-csv')?.addEventListener('click', () => {
-      syncFreshNotasOnExport();
+      syncFreshScreenOnExport();
       if (!this.scraped) return;
-      const bundle = buildExportBundle(this.scraped);
+      const bundle = buildExportBundle(this.scraped, this.getCurrentExportOptions());
       const csv = exportToCsv(bundle.headers, bundle.rows);
       downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `${bundle.baseFileName}.csv`);
     });
 
     q<HTMLButtonElement>('ps-exp-json')?.addEventListener('click', () => {
-      syncFreshNotasOnExport();
+      syncFreshScreenOnExport();
       if (!this.scraped) return;
-      const bundle = buildExportBundle(this.scraped);
+      const bundle = buildExportBundle(this.scraped, this.getCurrentExportOptions());
       downloadBlob(
         new Blob([exportToJson(this.scraped)], { type: 'application/json;charset=utf-8' }),
         `${bundle.baseFileName}.json`
@@ -3233,6 +3358,7 @@ export class PreenchePanelController {
     });
 
     q<HTMLButtonElement>('ps-exp-refresh')?.addEventListener('click', () => {
+      this.expFreqDatesInitialized = false;
       this.refreshContext();
       this.render();
     });

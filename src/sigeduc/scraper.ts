@@ -900,7 +900,50 @@ export function scrapeGerenciarAvaliacoes(doc: Document): ScrapedAvaliacoesScree
   };
 }
 
-export function buildExportBundle(data: ScrapedScreenData): {
+export function isCalendarDateFilled(date: Pick<ScrapedCalendarDate, 'status'>): boolean {
+  const norm = String(date.status ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  if (/(?:^|[\s_-])nao[\s_-]*lancad[ao]/.test(norm)) return false;
+  return /(?:^|[\s_-])lancad[ao]/.test(norm);
+}
+
+export type FreqExportDatePreset = 'unfilled' | 'all' | 'custom';
+
+export interface BuildExportBundleOptions {
+  freqDatePreset?: FreqExportDatePreset;
+  freqSelectedDates?: string[];
+}
+
+export function resolveFrequenciaExportDates(
+  data: ScrapedFrequenciaScreen,
+  options: BuildExportBundleOptions = {}
+): string[] {
+  const preset: FreqExportDatePreset = options.freqDatePreset ?? 'unfilled';
+  const allDates = data.datasDisponiveis.map((d) => d.display);
+  const unfilledDates = data.datasDisponiveis.filter((d) => !isCalendarDateFilled(d)).map((d) => d.display);
+
+  let chosen: string[] = [];
+  if (preset === 'all') {
+    chosen = allDates;
+  } else if (preset === 'custom') {
+    const selectedSet = new Set(options.freqSelectedDates ?? []);
+    chosen = allDates.filter((dt) => selectedSet.has(dt));
+    if (chosen.length === 0 && (options.freqSelectedDates?.length ?? 0) > 0) {
+      chosen = options.freqSelectedDates!.slice();
+    }
+  } else {
+    chosen = unfilledDates.length > 0 ? unfilledDates : allDates;
+  }
+
+  return chosen.length > 0 ? chosen : [data.dataAberta ?? 'DD/MM/AAAA'];
+}
+
+export function buildExportBundle(
+  data: ScrapedScreenData,
+  options: BuildExportBundleOptions = {}
+): {
   baseFileName: string;
   headers: string[];
   rows: Array<Array<string | number>>;
@@ -1005,8 +1048,7 @@ export function buildExportBundle(data: ScrapedScreenData): {
   }
 
   if (data.kind === 'lancar_frequencia') {
-    const recentDates = data.datasDisponiveis.slice(-5).map((d) => d.display);
-    const dateCols = recentDates.length > 0 ? recentDates : [data.dataAberta ?? 'DD/MM/AAAA'];
+    const dateCols = resolveFrequenciaExportDates(data, options);
     const headers = ['Matrícula', 'Nome', ...dateCols, 'Observação'];
     const rows = data.alunos.map((st) => [
       st.matricula,
