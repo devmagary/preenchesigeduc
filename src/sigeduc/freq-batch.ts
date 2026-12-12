@@ -80,9 +80,61 @@ export interface SigeducFrequenciaFeedback {
   successes: string[];
 }
 
+const SUCCESS_MESSAGE_RE =
+  /cadastrad[oa](?:\(a\))?\s+com\s+sucesso|gravad[oa]s?\s+com\s+sucesso|atualizad[oa]s?\s+com\s+sucesso|opera[çc][ãa]o\s+realizada\s+com\s+sucesso/i;
+
+function isElementHiddenInline(el: Element): boolean {
+  let cur: Element | null = el;
+  while (cur) {
+    const styleAttr = (cur.getAttribute?.('style') ?? '').toLowerCase();
+    if (styleAttr.includes('display:none') || styleAttr.includes('display: none')) {
+      return true;
+    }
+    cur = cur.parentElement ?? null;
+  }
+  return false;
+}
+
+/**
+ * Extrai texto visível de um elemento ignorando tags <script> e <style>
+ * (no SIGEduc, #painel-erros / #painelErrosAjax embutem <script>function fecharPainelErros()</script> e <style>).
+ */
+function extractVisibleTextWithoutScripts(el: Element): string {
+  const childNodes = (el as { childNodes?: ArrayLike<Node> }).childNodes;
+  if (!childNodes || childNodes.length === 0) {
+    return String(el.textContent ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    // 3 = TEXT_NODE, 1 = ELEMENT_NODE
+    if (node.nodeType === 3) {
+      if (node.nodeValue) parts.push(node.nodeValue);
+      return;
+    }
+    if (node.nodeType === 1) {
+      const tag = String((node as Element).tagName ?? '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+      const children = node.childNodes;
+      if (children) {
+        for (let i = 0; i < children.length; i++) {
+          walk(children[i]);
+        }
+      }
+    }
+  };
+  walk(el);
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 /**
  * Extrai mensagens explícitas de erro ou sucesso renderizadas pelo SIGEduc após gravação de frequência.
- * Evita falsos positivos sobre textos estáticos da tela (como `.descricaoOperacao`).
+ *
+ * No SIGEduc/SIGAA, o container `#painel-erros` (e `#painelErrosAjax`) é genérico:
+ * - Erros reais ficam em `ul.erros li` / `.erros li` / `.msgErro`
+ * - Sucessos ficam em `ul.info li` (mesmo dentro de `#painel-erros`!) / `.msgSucesso`
+ * - Também embute tags `<script>` e `<style>` que precisam ser ignoradas.
  */
 export function extractSigeducFrequenciaFeedback(doc: Document): SigeducFrequenciaFeedback {
   const errors: string[] = [];
@@ -99,35 +151,26 @@ export function extractSigeducFrequenciaFeedback(doc: Document): SigeducFrequenc
     target.push(txt);
   };
 
-  const errorSelectors = [
-    '#painel-erros li',
-    '#painel-erros p',
-    '#painelErrosAjax li',
-    '#painelErrosAjax p',
-    '#painelErrosAjax',
-    'ul.erros li',
-    '.erros li',
-    '.msgErro',
-    '.rich-messages-label',
-  ];
-
-  for (const sel of errorSelectors) {
+  const successSelectors = ['ul.info li', '.info li', '.msgSucesso', '.sucesso'];
+  for (const sel of successSelectors) {
     for (const el of Array.from(doc.querySelectorAll(sel))) {
-      // Se for #painelErrosAjax e contiver filhos li/p, preferir os filhos para evitar concatenação duplicada
-      if (sel === '#painelErrosAjax' && el.querySelector('li, p')) continue;
-      // Ignorar alertas de erro ocultos via CSS inline
-      const styleAttr = (el.getAttribute('style') ?? '').toLowerCase();
-      if (styleAttr.includes('display:none') || styleAttr.includes('display: none')) continue;
-      pushUnique(errors, seenErr, el.textContent);
+      if (isElementHiddenInline(el)) continue;
+      pushUnique(successes, seenOk, extractVisibleTextWithoutScripts(el));
     }
   }
 
-  const successSelectors = ['.msgSucesso', 'ul.info li', '.info li', '.sucesso'];
-  for (const sel of successSelectors) {
+  const errorSelectors = ['ul.erros li', '.erros li', '.msgErro', '.rich-messages-label.erro', '.rich-messages-label.error'];
+  for (const sel of errorSelectors) {
     for (const el of Array.from(doc.querySelectorAll(sel))) {
-      const styleAttr = (el.getAttribute('style') ?? '').toLowerCase();
-      if (styleAttr.includes('display:none') || styleAttr.includes('display: none')) continue;
-      pushUnique(successes, seenOk, el.textContent);
+      if (isElementHiddenInline(el)) continue;
+      if (el.closest?.('ul.info, .info, .msgSucesso, .sucesso')) continue;
+      const txt = extractVisibleTextWithoutScripts(el);
+      if (!txt) continue;
+      if (SUCCESS_MESSAGE_RE.test(txt)) {
+        pushUnique(successes, seenOk, txt);
+      } else {
+        pushUnique(errors, seenErr, txt);
+      }
     }
   }
 

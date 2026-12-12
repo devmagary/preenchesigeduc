@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import * as XLSX from 'xlsx';
 import { parseWorkbookBuffer } from '../../src/core/spreadsheet';
@@ -86,36 +87,45 @@ describe('freq-batch state helpers & Excel M/D/YYYY headers', () => {
     expect(report.datesProcessed[0].autoSaved).toBe(true);
   });
 
-  it('detecta mensagens reais de erro e sucesso do SIGEduc sem falsos positivos', () => {
-    const makeFakeDoc = (map: Record<string, Array<{ text: string; style?: string; hasChild?: boolean }>>) =>
-      ({
-        querySelectorAll: (sel: string) =>
-          (map[sel] ?? []).map((item) => ({
-            textContent: item.text,
-            getAttribute: (name: string) => (name === 'style' ? item.style ?? '' : ''),
-            querySelector: () => (item.hasChild ? {} : null),
-          })),
-      }) as unknown as Document;
+  it('detecta mensagens reais de erro e sucesso do SIGEduc ignorando ul.info, <script> e <style> dentro de #painel-erros', () => {
+    const parseDoc = (html: string) => new DOMParser().parseFromString(html, 'text/html');
 
-    const clean = extractSigeducFrequenciaFeedback(makeFakeDoc({}));
-    expect(clean.errors).toEqual([]);
-    expect(clean.successes).toEqual([]);
+    const cleanDoc = parseDoc(`<body><span id="painelErrosAjax"></span></body>`);
+    expect(extractSigeducFrequenciaFeedback(cleanDoc)).toEqual({
+      errors: [],
+      successes: [],
+    });
 
-    const wrongPwd = extractSigeducFrequenciaFeedback(
-      makeFakeDoc({
-        '#painel-erros li': [{ text: 'A senha informada não confere.' }],
-        '#painelErrosAjax': [{ text: 'Oculto', style: 'display:none' }],
-      })
-    );
-    expect(wrongPwd.errors).toEqual(['A senha informada não confere.']);
+    // Caso real do SIGEduc: #painel-erros exibe ul.info de sucesso + <script> fecharPainelErros + <style> .orientacoes
+    const realSuccessDoc = parseDoc(`
+      <body>
+        <span id="painelErrosAjax">
+          <div id="painel-erros">
+            <ul class="info"><li>Frequência cadastrado(a) com sucesso!</li></ul>
+            <script>function fecharPainelErros() { var iterator = document.evaluate("//div[@id='painel-erros']", document, null, XPathResult.UNORDERED_NODE_ITERATOR_TYPE, null); }</script>
+            <style>.orientacoes{ z-index: 999999; border: 1px solid gray; }</style>
+          </div>
+        </span>
+      </body>
+    `);
+    const okRes = extractSigeducFrequenciaFeedback(realSuccessDoc);
+    expect(okRes.errors).toEqual([]);
+    expect(okRes.successes).toEqual(['Frequência cadastrado(a) com sucesso!']);
 
-    const savedOk = extractSigeducFrequenciaFeedback(
-      makeFakeDoc({
-        '.msgSucesso': [{ text: 'Frequências gravadas com sucesso!' }],
-      })
-    );
-    expect(savedOk.errors).toEqual([]);
-    expect(savedOk.successes).toEqual(['Frequências gravadas com sucesso!']);
+    // Erro real de senha em ul.erros (e erro oculto ignorado)
+    const wrongPwdDoc = parseDoc(`
+      <body>
+        <div id="painel-erros">
+          <ul class="erros"><li>A senha informada não confere.</li></ul>
+          <script>function fecharPainelErros() {}</script>
+          <style>.orientacoes{ z-index: 999999; }</style>
+        </div>
+        <div style="display: none"><ul class="erros"><li>Erro oculto</li></ul></div>
+      </body>
+    `);
+    const errRes = extractSigeducFrequenciaFeedback(wrongPwdDoc);
+    expect(errRes.errors).toEqual(['A senha informada não confere.']);
+    expect(errRes.successes).toEqual([]);
   });
 
   it('lê corretamente planilha .xlsx com cabeçalhos de data formatados em M/D/YYYY como DD/MM/AAAA', () => {
