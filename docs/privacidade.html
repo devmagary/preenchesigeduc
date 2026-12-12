@@ -163,9 +163,9 @@
       <h2>2. Dados tratados localmente e armazenamento no navegador</h2>
       <ul>
         <li><strong>Planilhas e colagem (<code>.xlsx</code>, <code>.xls</code>, <code>.csv</code>):</strong> lidas exclusivamente na memória RAM da aba enquanto o painel está aberto, sem upload para nenhum servidor.</li>
-        <li><strong>Credenciais e senhas:</strong> a extensão nunca salva senhas em <code>chrome.storage</code>, <code>localStorage</code>, <code>sessionStorage</code>, cookies ou logs. Caso o modo opcional de auto-gravação seja ativado pelo usuário, a senha permanece apenas em memória RAM da instância atual e é zerada automaticamente ao término ou fechamento do painel.</li>
+        <li><strong>Credenciais e senhas:</strong> a extensão nunca salva senhas em <code>chrome.storage</code>, <code>localStorage</code>, <code>sessionStorage</code>, cookies ou logs. Caso o modo opcional de auto-gravação seja ativado pelo usuário, a senha permanece apenas em memória RAM (na instância da aba ou, durante recarregamentos de múltiplas datas de frequência, no service worker da extensão com escopo restrito à aba ativa e expiração automática) e é zerada automaticamente ao término, cancelamento, erro ou fechamento do painel/aba.</li>
         <li><strong>Preferências visuais (<code>localStorage</code>):</strong> armazena localmente apenas escolhas de interface do próprio usuário — tema claro/escuro (<code>preenche_sigeduc_theme</code>) e escala de fonte (<code>preenche_sigeduc_font_scale</code>).</li>
-        <li><strong>Estado temporário de fluxo (<code>sessionStorage</code>):</strong> armazena apenas fila transitória de trabalho na aba ativa (<code>preenche_sigeduc_batch_extract_v1</code>, <code>preenche_sigeduc_batch_audit_v1</code> e <code>preenche_sigeduc_pending_nr</code>), sem senhas, sendo removida ao concluir a operação ou encerrar a sessão do navegador.</li>
+        <li><strong>Estado temporário de fluxo (<code>sessionStorage</code>):</strong> armazena apenas fila transitória de trabalho na aba ativa (<code>preenche_sigeduc_batch_extract_v1</code>, <code>preenche_sigeduc_batch_audit_v1</code>, <code>preenche_sigeduc_freq_batch_v1</code> e <code>preenche_sigeduc_pending_nr</code>), sem senhas, sendo removida ao concluir a operação ou encerrar a sessão do navegador.</li>
       </ul>
     </section>
 

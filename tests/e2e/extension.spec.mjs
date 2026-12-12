@@ -536,10 +536,25 @@ async function runTests() {
       document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-freq-run').click();
     });
 
-    await page.waitForFunction(() => {
-      const sr = document.getElementById('preenche-sigeduc-host')?.shadowRoot;
-      return (sr?.querySelectorAll('#ps-freq-report tbody tr')?.length ?? 0) === 4;
-    }, null, { timeout: 30000 });
+    // Aguardar conclusão do lote multi-datas atravessando 3 recarregamentos completos (full POST JSF)!
+    const waitFreqDeadline = Date.now() + 30000;
+    let freqDone = false;
+    while (Date.now() < waitFreqDeadline) {
+      try {
+        const count = await page.evaluate(() => {
+          const sr = document.getElementById('preenche-sigeduc-host')?.shadowRoot;
+          return sr?.querySelectorAll('#ps-freq-report tbody tr')?.length ?? 0;
+        });
+        if (count === 4) {
+          freqDone = true;
+          break;
+        }
+      } catch {
+        // Página em transição de reload pós-POST; continuar aguardando
+      }
+      await page.waitForTimeout(150);
+    }
+    assert.equal(freqDone, true, 'Lote multi-datas deve concluir todas as 4 datas após os recarregamentos de Gravar Frequências');
     await page.screenshot({ path: path.join(evidenciasDir, 'frequencia_multiplas_datas_desktop.png') });
 
     await captureDownload(
@@ -555,17 +570,23 @@ async function runTests() {
     assert.equal(freqReport.datesProcessed[2].status, 'filled'); // 19/08
     assert.equal(freqReport.datesProcessed[3].status, 'date_unavailable'); // 25/08
 
-    // Confirmar lógica invertida aplicada na última data carregada (19/08/2026: Bruno=F, Ana=P, Gabriela=P)
-    const freqCheckboxes19 = await page.evaluate(() => ({
-      anaSlot0: document.getElementById('formFrequencia:rows:0:slot0').checked,
-      brunoSlot0: document.getElementById('formFrequencia:rows:1:slot0').checked,
-      gabrielaSlot0: document.getElementById('formFrequencia:rows:6:slot0').checked,
-      savedCount: window.__freqSaved || 0,
-    }));
-    assert.equal(freqCheckboxes19.anaSlot0, false);
-    assert.equal(freqCheckboxes19.brunoSlot0, true);
-    assert.equal(freqCheckboxes19.gabrielaSlot0, false);
-    assert.equal(freqCheckboxes19.savedCount, 3);
+    // Confirmar no servidor mock que TODAS as 3 datas válidas foram submetidas via POST real com os checkboxes corretos (incluindo checkboxes sem id, apenas name!)
+    const freqServerMetrics = await (await fetch(`${srv.baseUrl}/__metrics`)).json();
+    assert.equal(freqServerMetrics.freqSavedCount, 3, 'Todas as 3 datas válidas devem ter disparado gravação real via POST');
+    assert.equal(freqServerMetrics.freqSavedEvents[0].dateDisplay, '05/08/2026');
+    assert.equal(freqServerMetrics.freqSavedEvents[0].checkedNames.includes('formFrequencia:rows:0:slot0'), true, '05/08: Ana=F');
+    assert.equal(freqServerMetrics.freqSavedEvents[0].checkedNames.includes('formFrequencia:rows:1:slot0'), false, '05/08: Bruno=P');
+    assert.equal(freqServerMetrics.freqSavedEvents[0].checkedNames.includes('formFrequencia:rows:6:slot0'), true, '05/08: Gabriela=F');
+    assert.equal(freqServerMetrics.freqSavedEvents[1].dateDisplay, '12/08/2026');
+    assert.equal(freqServerMetrics.freqSavedEvents[1].checkedNames.includes('formFrequencia:rows:0:slot0'), true, '12/08: Ana=2 slot0 (checkbox sem id)');
+    assert.equal(freqServerMetrics.freqSavedEvents[1].checkedNames.includes('formFrequencia:rows:0:slot1'), true, '12/08: Ana=2 slot1 (checkbox sem id)');
+    assert.equal(freqServerMetrics.freqSavedEvents[1].checkedNames.includes('formFrequencia:rows:1:slot0'), false, '12/08: Bruno=1 (presente) slot0');
+    assert.equal(freqServerMetrics.freqSavedEvents[1].checkedNames.includes('formFrequencia:rows:6:slot0'), true, '12/08: Gabriela=F slot0 (checkbox sem id)');
+    assert.equal(freqServerMetrics.freqSavedEvents[1].checkedNames.includes('formFrequencia:rows:6:slot1'), true, '12/08: Gabriela=F slot1 (checkbox sem id)');
+    assert.equal(freqServerMetrics.freqSavedEvents[2].dateDisplay, '19/08/2026');
+    assert.equal(freqServerMetrics.freqSavedEvents[2].checkedNames.includes('formFrequencia:rows:1:slot0'), true, '19/08: Bruno=F (checkbox sem id)');
+    assert.equal(freqServerMetrics.freqSavedEvents[2].checkedNames.includes('formFrequencia:rows:0:slot0'), false, '19/08: Ana=P');
+    assert.equal(freqServerMetrics.freqSavedEvents[2].checkedNames.includes('formFrequencia:rows:6:slot0'), false, '19/08: Gabriela=P');
 
     // Confirmar nenhuma senha persistida em storage
     const storageCheck = await page.evaluate(() => ({
@@ -574,6 +595,61 @@ async function runTests() {
     }));
     assert.equal(storageCheck.ls.includes('SenhaTeste123'), false);
     assert.equal(storageCheck.ss.includes('SenhaTeste123'), false);
+
+    // Regressão anti-reabertura: após concluir o lote de frequência, trocar de página NÃO deve reabrir o painel sozinho
+    await page.goto(`${srv.baseUrl}/sigeduc/portais/docente/docente.jsf`);
+    await page.waitForSelector('#preenche-sigeduc-host', { state: 'attached', timeout: 10000 });
+    await page.waitForTimeout(250);
+    const freqDrawerClosedOnPortal = await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host')?.shadowRoot;
+      return !sr?.getElementById('ps-drawer')?.classList.contains('open');
+    });
+    assert.equal(freqDrawerClosedOnPortal, true, 'Após concluir lote de frequência, painel não deve abrir sozinho no Portal Docente');
+
+    // Testar interrupção imediata quando SIGEduc retorna erro de senha após reload (não insistir nas próximas datas!)
+    await page.goto(`${srv.baseUrl}/sigeduc/diario_classe/frequencia_aluno/form.jsf`);
+    await openPanel(page);
+    await page.evaluate((txt) => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const details = sr.getElementById('ps-freq-import-details');
+      if (details) details.open = true;
+      sr.getElementById('ps-freq-paste').value = txt;
+      sr.getElementById('ps-freq-parse-paste').click();
+    }, pastedTsv);
+    await page.waitForFunction(() => Boolean(document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-freq-autosave')));
+    await page.evaluate(() => {
+      const sr = document.getElementById('preenche-sigeduc-host').shadowRoot;
+      const cb = sr.getElementById('ps-freq-autosave');
+      cb.checked = true;
+      cb.dispatchEvent(new Event('change', { bubbles: true }));
+      const pwd = sr.getElementById('ps-freq-pwd');
+      pwd.value = 'ERRADA';
+      pwd.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await fetch(`${srv.baseUrl}/__reset`);
+    await page.evaluate(() => {
+      document.getElementById('preenche-sigeduc-host').shadowRoot.getElementById('ps-freq-run').click();
+    });
+    const waitErrDeadline = Date.now() + 15000;
+    let errReportText = '';
+    while (Date.now() < waitErrDeadline) {
+      try {
+        const txt = await page.evaluate(() => {
+          const sr = document.getElementById('preenche-sigeduc-host')?.shadowRoot;
+          return sr?.getElementById('ps-freq-report')?.textContent ?? '';
+        });
+        if (txt.includes('A senha informada não confere')) {
+          errReportText = txt;
+          break;
+        }
+      } catch {
+        // aguardando reload pós-POST
+      }
+      await page.waitForTimeout(150);
+    }
+    assert.ok(errReportText.includes('A senha informada não confere'), 'Lote com senha errada deve parar no 1º reload exibindo erro do SIGEduc');
+    const errMetrics = await (await fetch(`${srv.baseUrl}/__metrics`)).json();
+    assert.equal(errMetrics.freqSavedCount, 0, 'Com senha incorreta, nenhuma gravação deve ser contabilizada');
 
     // 3B. P2.4 & P2.5: Extração em Lote de Todas as Turmas (Portal Docente) + Planilha Consolidada Padrão CETEP
     console.log('[E2E] 3B. Testando Extração em Lote (Ensino Médio 1ª Un. + Técnico 2ª Un.) + CETEP (.xlsx)...');

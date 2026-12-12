@@ -7,7 +7,12 @@ import {
 } from '../core/attendance';
 import { matchStudentsExact, type SheetRowRef, type StudentMatchResult } from '../core/normalize';
 import { detectSigeducScreen } from './detector';
-import { scrapeLancarFrequencia, type ScrapedFrequenciaScreen } from './scraper';
+import {
+  scrapeLancarFrequencia,
+  type ScrapedAlunoFrequencia,
+  type ScrapedCalendarDate,
+  type ScrapedFrequenciaScreen,
+} from './scraper';
 
 export interface AttendanceDateResult {
   dateDisplay: string;
@@ -71,10 +76,91 @@ export function buildAttendancePreview(
   return { dateColumns, match };
 }
 
-function waitForCalendarDateLoad(
+export function findCalendarDateLink(doc: Document, calEntry: ScrapedCalendarDate): HTMLElement | null {
+  if (calEntry.linkId) {
+    const byId = doc.getElementById(calEntry.linkId);
+    if (byId) return byId;
+  }
+  const calForm = doc.querySelector('#formCalendarios');
+  if (!calForm) return null;
+  const diaRe = new RegExp(`'dia'\\s*:\\s*${calEntry.day}\\b`);
+  const mesRe = new RegExp(`'mes'\\s*:\\s*${calEntry.monthZeroBased}\\b`);
+  const anoRe = new RegExp(`'ano'\\s*:\\s*${calEntry.year}\\b`);
+  for (const a of Array.from(calForm.querySelectorAll('a[onclick]'))) {
+    const onclick = a.getAttribute('onclick') ?? '';
+    if (diaRe.test(onclick) && mesRe.test(onclick) && anoRe.test(onclick)) {
+      return a as HTMLElement;
+    }
+  }
+  return null;
+}
+
+function findFrequenciaTableRow(doc: Document, rowIndex: number): HTMLTableRowElement | null {
+  for (const tbl of Array.from(doc.querySelectorAll('table'))) {
+    const cap = tbl.querySelector('caption')?.textContent ?? '';
+    if (cap.includes('Lista de Frequência')) {
+      const rows = Array.from(tbl.querySelectorAll('tbody tr'));
+      return (rows[rowIndex] as HTMLTableRowElement | undefined) ?? null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Localiza o checkbox de falta do estudante/horário no DOM do SIGEduc.
+ * No SIGEduc real, os checkboxes da frequência frequentemente NÃO possuem atributo `id`,
+ * apenas `name="formFrequencia:...:<idx>:..."`. Por isso tentamos `id`, depois `name` e,
+ * por fim, fallback estrutural pela linha da tabela.
+ */
+export function findAttendanceCheckboxForSlot(
+  doc: Document,
+  pageStudent: ScrapedAlunoFrequencia,
+  slotIdx: number
+): HTMLInputElement | null {
+  const cbId = pageStudent.checkboxIds[slotIdx];
+  if (cbId) {
+    const byId = doc.getElementById(cbId) as HTMLInputElement | null;
+    if (byId) return byId;
+  }
+
+  const cbName = pageStudent.checkboxNames?.[slotIdx];
+  if (cbName) {
+    const scope = doc.querySelector('#formFrequencia') ?? doc;
+    for (const el of Array.from(scope.querySelectorAll('input[type="checkbox"]'))) {
+      const inp = el as HTMLInputElement;
+      if (inp.name === cbName) return inp;
+    }
+  }
+
+  const tr = findFrequenciaTableRow(doc, pageStudent.index);
+  if (tr) {
+    const cbs = Array.from(tr.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+    return cbs[slotIdx] ?? null;
+  }
+
+  return null;
+}
+
+function findObservationTextarea(doc: Document, pageStudent: ScrapedAlunoFrequencia): HTMLTextAreaElement | null {
+  if (pageStudent.observacaoInputId) {
+    const byId = doc.getElementById(pageStudent.observacaoInputId) as HTMLTextAreaElement | null;
+    if (byId) return byId;
+  }
+  if (pageStudent.observacaoInputName) {
+    const scope = doc.querySelector('#formFrequencia') ?? doc;
+    for (const el of Array.from(scope.querySelectorAll('textarea'))) {
+      const ta = el as HTMLTextAreaElement;
+      if (ta.name === pageStudent.observacaoInputName) return ta;
+    }
+  }
+  const tr = findFrequenciaTableRow(doc, pageStudent.index);
+  return (tr?.querySelector('textarea') as HTMLTextAreaElement | null) ?? null;
+}
+
+export function waitForCalendarDateLoad(
   doc: Document,
   expectedDisplay: string,
-  timeoutMs = 6000
+  timeoutMs = 8000
 ): Promise<boolean> {
   return new Promise((resolve) => {
     const start = Date.now();
@@ -87,7 +173,8 @@ function waitForCalendarDateLoad(
 
     const check = () => {
       const current = scrapeLancarFrequencia(doc);
-      if (current.dataAberta === expectedDisplay && (xhrDone || Date.now() - start > 50)) {
+      const hasRowsOrSettled = current.alunos.length > 0 || (xhrDone && Date.now() - start > 150);
+      if (current.dataAberta === expectedDisplay && hasRowsOrSettled && (xhrDone || Date.now() - start > 50)) {
         window.removeEventListener('preenche-sigeduc:xhr-end', onXhrEnd);
         resolve(true);
         return;
@@ -101,6 +188,67 @@ function waitForCalendarDateLoad(
     };
     setTimeout(check, 30);
   });
+}
+
+export function waitForPageBridgeReady(doc: Document, timeoutMs = 600): Promise<void> {
+  if (doc.documentElement?.dataset?.preencheBridgeReady === '1') {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const tick = () => {
+      if (doc.documentElement?.dataset?.preencheBridgeReady === '1' || Date.now() - start >= timeoutMs) {
+        resolve();
+        return;
+      }
+      setTimeout(tick, 25);
+    };
+    setTimeout(tick, 25);
+  });
+}
+
+export async function triggerFrequenciaAutoSave(
+  doc: Document,
+  autoSavePassword: string,
+  options: { waitReloadMs?: number } = {}
+): Promise<{ clicked: boolean; unloading: boolean; warning?: string }> {
+  const pwdInput = doc.getElementById('formFrequencia:senha') as HTMLInputElement | null;
+  const btnGravar = doc.getElementById('formFrequencia:botaoGravarFreq') as HTMLElement | null;
+  if (!pwdInput || !btnGravar) {
+    return {
+      clicked: false,
+      unloading: false,
+      warning: 'Botão Gravar Frequências ou campo de senha não encontrado.',
+    };
+  }
+
+  await waitForPageBridgeReady(doc, 600);
+
+  let unloading = false;
+  const onBeforeUnload = () => {
+    unloading = true;
+  };
+  window.addEventListener('beforeunload', onBeforeUnload, { once: true });
+
+  pwdInput.value = autoSavePassword;
+  pwdInput.dispatchEvent(new Event('input', { bubbles: true }));
+  pwdInput.dispatchEvent(new Event('change', { bubbles: true }));
+
+  window.dispatchEvent(new CustomEvent('preenche-sigeduc:arm-confirm', { detail: { ttlMs: 5000 } }));
+  btnGravar.click();
+
+  const waitMs = options.waitReloadMs ?? 900;
+  const start = Date.now();
+  while (!unloading && Date.now() - start < waitMs) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+
+  window.removeEventListener('beforeunload', onBeforeUnload);
+  if (!unloading) {
+    window.dispatchEvent(new CustomEvent('preenche-sigeduc:disarm-confirm'));
+  }
+
+  return { clicked: true, unloading };
 }
 
 export async function fillSingleLoadedDate(options: {
@@ -165,15 +313,13 @@ export async function fillSingleLoadedDate(options: {
     }
     if (parsed.status === 'skip') continue;
 
-    const slotCount = Math.max(1, pageStudent.checkboxIds.length);
+    const slotCount = Math.max(1, pageStudent.checkboxIds.length, pageStudent.checkboxNames?.length ?? 0);
     const { checkboxes, warning } = toSigeducCheckboxes(parsed, slotCount);
     if (warning) warnings.push(`${pageStudent.nome}: ${warning}`);
 
     let hasAbsence = false;
     checkboxes.forEach((shouldCheck, slotIdx) => {
-      const cbId = pageStudent.checkboxIds[slotIdx];
-      if (!cbId) return;
-      const cb = doc.getElementById(cbId) as HTMLInputElement | null;
+      const cb = findAttendanceCheckboxForSlot(doc, pageStudent, slotIdx);
       if (!cb) return;
       if (cb.checked !== shouldCheck) {
         cb.checked = shouldCheck;
@@ -185,10 +331,10 @@ export async function fillSingleLoadedDate(options: {
     if (hasAbsence) absentStudentsCount++;
     else presentStudentsCount++;
 
-    if (observationColumn && pageStudent.observacaoInputId) {
+    if (observationColumn) {
       const obsRaw = row[observationColumn] ?? '';
       const obsClean = sanitizeObservation(obsRaw);
-      const ta = doc.getElementById(pageStudent.observacaoInputId) as HTMLTextAreaElement | null;
+      const ta = findObservationTextarea(doc, pageStudent);
       if (ta && obsClean) {
         ta.value = obsClean;
         ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -199,18 +345,11 @@ export async function fillSingleLoadedDate(options: {
 
   let autoSaved = false;
   if (autoSavePassword !== null && autoSavePassword.length > 0) {
-    const pwdInput = doc.getElementById('formFrequencia:senha') as HTMLInputElement | null;
-    const btnGravar = doc.getElementById('formFrequencia:botaoGravarFreq') as HTMLElement | null;
-    if (pwdInput && btnGravar) {
-      pwdInput.value = autoSavePassword;
-      pwdInput.dispatchEvent(new Event('input', { bubbles: true }));
-      window.dispatchEvent(new CustomEvent('preenche-sigeduc:arm-confirm', { detail: { ttlMs: 4000 } }));
-      btnGravar.click();
-      await new Promise((r) => setTimeout(r, 150));
-      window.dispatchEvent(new CustomEvent('preenche-sigeduc:disarm-confirm'));
+    const saveRes = await triggerFrequenciaAutoSave(doc, autoSavePassword, { waitReloadMs: 200 });
+    if (saveRes.clicked) {
       autoSaved = true;
-    } else {
-      warnings.push('Botão Gravar Frequências ou campo de senha não encontrado.');
+    } else if (saveRes.warning) {
+      warnings.push(saveRes.warning);
     }
   }
 
@@ -320,7 +459,7 @@ export async function executeMultiDateAttendance(
         continue;
       }
 
-      const link = doc.getElementById(calEntry.linkId) as HTMLElement | null;
+      const link = findCalendarDateLink(doc, calEntry);
       if (!link) {
         datesProcessed.push({
           dateDisplay: parsedDate.display,
@@ -341,7 +480,7 @@ export async function executeMultiDateAttendance(
       }
 
       link.click();
-      const loaded = await waitForCalendarDateLoad(doc, parsedDate.display, 6000);
+      const loaded = await waitForCalendarDateLoad(doc, parsedDate.display, 8000);
       if (!loaded) {
         datesProcessed.push({
           dateDisplay: parsedDate.display,

@@ -430,7 +430,7 @@ export function parseWorkbookBuffer(buffer: ArrayBuffer, filename: string): Pars
 
   let wb: XLSX.WorkBook;
   try {
-    wb = XLSX.read(buffer, { type: 'array', cellDates: false });
+    wb = XLSX.read(buffer, { type: 'array', cellDates: false, cellNF: true });
   } catch {
     throw new Error(`Não foi possível ler o arquivo "${filename}". Verifique se não está corrompido.`);
   }

@@ -127,19 +127,27 @@ export function parseDateHeader(raw: string | number): ParsedDateInfo | null {
     }
   }
 
-  // DD/MM/AAAA ou DD-MM-AAAA ou DD/MM/AA
+  // DD/MM/AAAA ou DD-MM-AAAA ou DD/MM/AA (com fallback seguro para MM/DD/AAAA inequívoco ex.: 10/14/2026)
   const brMatch = text.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
   if (brMatch) {
-    const day = Number(brMatch[1]);
-    const month1 = Number(brMatch[2]);
+    const part1 = Number(brMatch[1]);
+    const part2 = Number(brMatch[2]);
     let year = Number(brMatch[3]);
     if (year < 100) year += 2000;
-    if (isValidCalendarDate(day, month1, year)) {
+    if (isValidCalendarDate(part1, part2, year)) {
       return {
-        day,
-        monthZeroBased: month1 - 1,
+        day: part1,
+        monthZeroBased: part2 - 1,
         year,
-        display: `${String(day).padStart(2, '0')}/${String(month1).padStart(2, '0')}/${year}`,
+        display: `${String(part1).padStart(2, '0')}/${String(part2).padStart(2, '0')}/${year}`,
+      };
+    }
+    if (part1 >= 1 && part1 <= 12 && part2 > 12 && isValidCalendarDate(part2, part1, year)) {
+      return {
+        day: part2,
+        monthZeroBased: part1 - 1,
+        year,
+        display: `${String(part2).padStart(2, '0')}/${String(part1).padStart(2, '0')}/${year}`,
       };
     }
   }

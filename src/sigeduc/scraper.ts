@@ -63,8 +63,10 @@ export interface ScrapedAlunoFrequencia {
   nome: string;
   observacao: string;
   observacaoInputId: string | null;
+  observacaoInputName?: string | null;
   faltasPorHorario: boolean[];
   checkboxIds: string[];
+  checkboxNames?: string[];
 }
 
 export interface ScrapedFrequenciaScreen {
@@ -831,9 +833,11 @@ export function scrapeLancarFrequencia(doc: Document): ScrapedFrequenciaScreen {
         matricula,
         nome,
         observacao: textarea?.value ?? '',
-        observacaoInputId: textarea?.id ?? null,
+        observacaoInputId: textarea?.id || null,
+        observacaoInputName: textarea?.name || null,
         faltasPorHorario: checkboxes.map((cb) => cb.checked),
-        checkboxIds: checkboxes.map((cb) => cb.id),
+        checkboxIds: checkboxes.map((cb) => cb.id || ''),
+        checkboxNames: checkboxes.map((cb) => cb.name || ''),
       });
     });
   }

@@ -42,6 +42,14 @@ describe('attendance inverted logic & dates', () => {
     });
     // 46239 no Excel = 05/08/2026
     expect(parseDateHeader('46239')?.display).toBe('05/08/2026');
+    // Fallback inequívoco para cabeçalhos colados no formato americano M/D/YYYY (ex.: 10/14/2026)
+    expect(parseDateHeader('10/14/2026')).toEqual({
+      day: 14,
+      monthZeroBased: 9,
+      year: 2026,
+      display: '14/10/2026',
+    });
+    expect(parseDateHeader('10/21/2026')?.display).toBe('21/10/2026');
     expect(parseDateHeader('31/02/2026')).toBeNull();
   });
 

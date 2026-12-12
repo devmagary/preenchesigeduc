@@ -64,10 +64,24 @@ import {
 import { detectSigeducScreen, type ScreenDetection } from '../sigeduc/detector';
 import {
   buildAttendancePreview,
-  executeMultiDateAttendance,
+  fillSingleLoadedDate,
+  findCalendarDateLink,
+  triggerFrequenciaAutoSave,
+  waitForCalendarDateLoad,
   type AttendanceDateResult,
   type AttendanceFillReport,
 } from '../sigeduc/filler-frequencia';
+import {
+  buildFreqReportFromState,
+  clearFreqBatchState,
+  compactAttendanceRows,
+  extractSigeducFrequenciaFeedback,
+  isFreqBatchActivePhase,
+  loadFreqBatchState,
+  saveFreqBatchState,
+  type FreqBatchState,
+} from '../sigeduc/freq-batch';
+import { clearFreqRamSecret, getFreqRamSecret, setFreqRamSecret } from '../sigeduc/ram-secret-client';
 import {
   armConfirmationDialogAutoAccept,
   buildGradeFillPreview,
@@ -191,9 +205,11 @@ export class PreenchePanelController {
   private freqEmptyMeansPresent = true;
   private freqAutoSave = false;
   private freqRamPassword = '';
+  private freqResumePassword = '';
   private freqAbort: AbortController | null = null;
   private lastFreqReport: AttendanceFillReport | null = null;
-  private pendingNextDateResolver: ((action: 'continue' | 'cancel') => void) | null = null;
+  private freqBatchState: FreqBatchState | null = null;
+  private freqBatchTimer: number | null = null;
 
   // Estado CETEP (P2.4), Extração em Lote (P2.5) e Auditoria em Lote Notas × FV (P1 #8)
   private portalBatchMode: 'cetep' | 'audit' = 'cetep';
@@ -234,6 +250,7 @@ export class PreenchePanelController {
     this.checkPendingNotRealizedOnLoad();
     this.checkBatchExtractOnLoad();
     this.checkBatchAuditOnLoad();
+    this.checkFreqBatchOnLoad();
     this.syncPageScrollLock();
     window.addEventListener('resize', () => this.syncPageScrollLock());
     this.render();
@@ -724,6 +741,470 @@ export class PreenchePanelController {
     }
   }
 
+  private checkFreqBatchOnLoad(): void {
+    const state = loadFreqBatchState();
+    if (!state) return;
+
+    this.freqBatchState = state;
+    const isActive = isFreqBatchActivePhase(state.phase);
+
+    if (this.detection.sessionExpired && isActive) {
+      void clearFreqRamSecret();
+      const nowIso = new Date().toISOString();
+      if (state.pendingResult) {
+        state.datesProcessed.push({
+          ...state.pendingResult,
+          status: 'session_expired',
+          autoSaved: false,
+          errors: [...state.pendingResult.errors, 'Sessão expirada durante a gravação da frequência.'],
+        });
+        state.pendingResult = null;
+      } else {
+        const curDate = state.dateColumns[state.currentIndex] ?? '';
+        state.datesProcessed.push({
+          dateDisplay: parseDateHeader(curDate)?.display ?? curDate,
+          status: 'session_expired',
+          matchedCount: 0,
+          absentStudentsCount: 0,
+          presentStudentsCount: 0,
+          invalidCount: 0,
+          invalidDetails: [],
+          autoSaved: false,
+          warnings: [],
+          errors: ['Sessão expirada. Faça login novamente.'],
+          notFoundInPage: [],
+          notInSheet: [],
+          duplicates: [],
+        });
+      }
+      state.phase = 'error';
+      state.finishedAt = nowIso;
+      state.resultShown = true;
+      state.errorMessage = 'Sessão do SIGEduc expirada durante o lote de frequência. Faça login novamente.';
+      saveFreqBatchState(state);
+      this.lastFreqReport = buildFreqReportFromState(state);
+      this.activeTab = 'frequencia';
+      this.isOpen = true;
+      return;
+    }
+
+    if (isActive && this.detection.screen !== 'lancar_frequencia') {
+      void clearFreqRamSecret();
+      if (state.datesProcessed.length > 0) {
+        state.phase = 'cancelled';
+        state.pendingResult = null;
+        state.finishedAt = new Date().toISOString();
+        state.resultShown = true;
+        saveFreqBatchState(state);
+      } else {
+        clearFreqBatchState();
+        this.freqBatchState = null;
+      }
+      return;
+    }
+
+    if (this.detection.screen !== 'lancar_frequencia') {
+      return;
+    }
+
+    const currentScr = scrapeLancarFrequencia(this.doc);
+    if (isActive && state.turma && currentScr.turma && state.turma !== currentScr.turma) {
+      void clearFreqRamSecret();
+      if (state.datesProcessed.length > 0) {
+        state.phase = 'cancelled';
+        state.pendingResult = null;
+        state.finishedAt = new Date().toISOString();
+        state.resultShown = true;
+        saveFreqBatchState(state);
+      } else {
+        clearFreqBatchState();
+        this.freqBatchState = null;
+      }
+      return;
+    }
+
+    if (state.phase === 'awaiting_reload_after_save') {
+      const feedback = extractSigeducFrequenciaFeedback(this.doc);
+      const nowIso = new Date().toISOString();
+      if (feedback.errors.length > 0) {
+        void clearFreqRamSecret();
+        const curCol = state.dateColumns[state.currentIndex] ?? '';
+        const failedRes: AttendanceDateResult = state.pendingResult
+          ? {
+              ...state.pendingResult,
+              status: 'error',
+              autoSaved: false,
+              errors: [...state.pendingResult.errors, ...feedback.errors],
+            }
+          : {
+              dateDisplay: parseDateHeader(curCol)?.display ?? curCol,
+              status: 'error',
+              matchedCount: 0,
+              absentStudentsCount: 0,
+              presentStudentsCount: 0,
+              invalidCount: 0,
+              invalidDetails: [],
+              autoSaved: false,
+              warnings: [],
+              errors: [...feedback.errors],
+              notFoundInPage: [],
+              notInSheet: [],
+              duplicates: [],
+            };
+        state.datesProcessed.push(failedRes);
+        state.pendingResult = null;
+        state.phase = 'error';
+        state.finishedAt = nowIso;
+        state.resultShown = true;
+        state.errorMessage = feedback.errors.join(' | ');
+        saveFreqBatchState(state);
+        this.lastFreqReport = buildFreqReportFromState(state);
+        this.activeTab = 'frequencia';
+        this.isOpen = true;
+        this.refreshContext();
+        return;
+      }
+
+      if (state.pendingResult) {
+        state.datesProcessed.push(state.pendingResult);
+        state.pendingResult = null;
+      }
+      state.currentIndex += 1;
+
+      if (state.currentIndex >= state.dateColumns.length) {
+        void clearFreqRamSecret();
+        state.phase = 'completed';
+        state.finishedAt = nowIso;
+        state.resultShown = true;
+        saveFreqBatchState(state);
+        this.lastFreqReport = buildFreqReportFromState(state);
+        this.activeTab = 'frequencia';
+        this.isOpen = true;
+        this.refreshContext();
+        return;
+      }
+
+      state.phase = 'running';
+      saveFreqBatchState(state);
+      this.activeTab = 'frequencia';
+      this.isOpen = true;
+      this.refreshContext();
+      if (this.freqBatchTimer !== null) window.clearTimeout(this.freqBatchTimer);
+      this.freqBatchTimer = window.setTimeout(() => {
+        void this.stepFreqBatch();
+      }, 220);
+      return;
+    }
+
+    if (state.phase === 'awaiting_manual_save') {
+      const feedback = extractSigeducFrequenciaFeedback(this.doc);
+      if (feedback.errors.length > 0) {
+        state.errorMessage = feedback.errors.join(' | ');
+        saveFreqBatchState(state);
+        this.activeTab = 'frequencia';
+        this.isOpen = true;
+        this.refreshContext();
+        return;
+      }
+
+      state.errorMessage = undefined;
+      if (state.pendingResult) {
+        state.datesProcessed.push(state.pendingResult);
+        state.pendingResult = null;
+      }
+      state.currentIndex += 1;
+      if (state.currentIndex >= state.dateColumns.length) {
+        state.phase = 'completed';
+        state.finishedAt = new Date().toISOString();
+        state.resultShown = true;
+        saveFreqBatchState(state);
+        this.lastFreqReport = buildFreqReportFromState(state);
+        this.activeTab = 'frequencia';
+        this.isOpen = true;
+        this.refreshContext();
+        return;
+      }
+
+      state.phase = 'running';
+      saveFreqBatchState(state);
+      this.activeTab = 'frequencia';
+      this.isOpen = true;
+      this.refreshContext();
+      if (this.freqBatchTimer !== null) window.clearTimeout(this.freqBatchTimer);
+      this.freqBatchTimer = window.setTimeout(() => {
+        void this.stepFreqBatch();
+      }, 220);
+      return;
+    }
+
+    if (state.phase === 'running') {
+      this.activeTab = 'frequencia';
+      this.isOpen = true;
+      this.refreshContext();
+      if (this.freqBatchTimer !== null) window.clearTimeout(this.freqBatchTimer);
+      this.freqBatchTimer = window.setTimeout(() => {
+        void this.stepFreqBatch();
+      }, 220);
+      return;
+    }
+
+    if (state.phase === 'paused_secret_expired') {
+      this.activeTab = 'frequencia';
+      this.isOpen = true;
+      this.refreshContext();
+      return;
+    }
+
+    // Estado finalizado (completed / cancelled / error): restaurar relatório na aba Frequência
+    // e abrir automaticamente UMA única vez se ainda não foi exibido.
+    if (!state.turma || !currentScr.turma || state.turma === currentScr.turma) {
+      this.lastFreqReport = buildFreqReportFromState(state);
+      if (!state.resultShown) {
+        state.resultShown = true;
+        saveFreqBatchState(state);
+        this.activeTab = 'frequencia';
+        this.isOpen = true;
+        this.refreshContext();
+      }
+    }
+  }
+
+  private async stepFreqBatch(): Promise<void> {
+    const state = loadFreqBatchState() ?? this.freqBatchState;
+    if (!state || state.phase !== 'running') return;
+    this.freqBatchState = state;
+    if (!this.freqAbort || this.freqAbort.signal.aborted) {
+      this.freqAbort = new AbortController();
+    }
+
+    while (state.currentIndex < state.dateColumns.length) {
+      if (this.freqAbort.signal.aborted) {
+        void clearFreqRamSecret();
+        state.phase = 'cancelled';
+        state.pendingResult = null;
+        state.finishedAt = new Date().toISOString();
+        state.resultShown = true;
+        saveFreqBatchState(state);
+        this.lastFreqReport = buildFreqReportFromState(state);
+        this.refreshContext();
+        this.render();
+        return;
+      }
+
+      const det = detectSigeducScreen(this.doc, window.location.href);
+      if (det.sessionExpired) {
+        void clearFreqRamSecret();
+        const curCol = state.dateColumns[state.currentIndex];
+        state.datesProcessed.push({
+          dateDisplay: parseDateHeader(curCol)?.display ?? curCol,
+          status: 'session_expired',
+          matchedCount: 0,
+          absentStudentsCount: 0,
+          presentStudentsCount: 0,
+          invalidCount: 0,
+          invalidDetails: [],
+          autoSaved: false,
+          warnings: [],
+          errors: ['Sessão expirada. Faça login novamente.'],
+          notFoundInPage: [],
+          notInSheet: [],
+          duplicates: [],
+        });
+        state.phase = 'error';
+        state.finishedAt = new Date().toISOString();
+        state.resultShown = true;
+        state.errorMessage = 'Sessão expirada. Faça login novamente.';
+        saveFreqBatchState(state);
+        this.lastFreqReport = buildFreqReportFromState(state);
+        this.refreshContext();
+        this.render();
+        return;
+      }
+
+      const col = state.dateColumns[state.currentIndex];
+      const parsedDate = parseDateHeader(col);
+      const screenBefore = scrapeLancarFrequencia(this.doc);
+
+      if (parsedDate && screenBefore.dataAberta !== parsedDate.display) {
+        const calEntry = screenBefore.datasDisponiveis.find((d) => d.display === parsedDate.display);
+        if (!calEntry) {
+          state.datesProcessed.push({
+            dateDisplay: parsedDate.display,
+            status: 'date_unavailable',
+            matchedCount: 0,
+            absentStudentsCount: 0,
+            presentStudentsCount: 0,
+            invalidCount: 0,
+            invalidDetails: [],
+            autoSaved: false,
+            warnings: [`Data ${parsedDate.display} indisponível ou sem aula no calendário da turma.`],
+            errors: [],
+            notFoundInPage: [],
+            notInSheet: [],
+            duplicates: [],
+          });
+          state.currentIndex += 1;
+          saveFreqBatchState(state);
+          this.render();
+          continue;
+        }
+
+        const link = findCalendarDateLink(this.doc, calEntry);
+        if (!link) {
+          state.datesProcessed.push({
+            dateDisplay: parsedDate.display,
+            status: 'date_unavailable',
+            matchedCount: 0,
+            absentStudentsCount: 0,
+            presentStudentsCount: 0,
+            invalidCount: 0,
+            invalidDetails: [],
+            autoSaved: false,
+            warnings: [`Link do calendário não encontrado para ${parsedDate.display}.`],
+            errors: [],
+            notFoundInPage: [],
+            notInSheet: [],
+            duplicates: [],
+          });
+          state.currentIndex += 1;
+          saveFreqBatchState(state);
+          this.render();
+          continue;
+        }
+
+        link.click();
+        const loaded = await waitForCalendarDateLoad(this.doc, parsedDate.display, 8000);
+        if (!loaded) {
+          state.datesProcessed.push({
+            dateDisplay: parsedDate.display,
+            status: 'error',
+            matchedCount: 0,
+            absentStudentsCount: 0,
+            presentStudentsCount: 0,
+            invalidCount: 0,
+            invalidDetails: [],
+            autoSaved: false,
+            warnings: [],
+            errors: [`Timeout ao carregar a lista de frequência de ${parsedDate.display}.`],
+            notFoundInPage: [],
+            notInSheet: [],
+            duplicates: [],
+          });
+          state.currentIndex += 1;
+          saveFreqBatchState(state);
+          this.render();
+          continue;
+        }
+      }
+
+      const res = await fillSingleLoadedDate({
+        doc: this.doc,
+        sheetRows: state.sheetRows,
+        nameColumn: state.nameColumn,
+        matriculaColumn: state.matriculaColumn,
+        observationColumn: state.observationColumn,
+        dateColumn: col,
+        emptyMeansPresent: state.emptyMeansPresent,
+        autoSavePassword: null,
+      });
+
+      if (state.mode === 'assisted') {
+        if (state.currentIndex >= state.dateColumns.length - 1) {
+          state.datesProcessed.push(res);
+          state.currentIndex += 1;
+          state.phase = 'completed';
+          state.finishedAt = new Date().toISOString();
+          state.resultShown = true;
+          saveFreqBatchState(state);
+          this.lastFreqReport = buildFreqReportFromState(state);
+          this.refreshContext();
+          this.render();
+          return;
+        }
+
+        state.pendingResult = res;
+        state.phase = 'awaiting_manual_save';
+        state.errorMessage = undefined;
+        saveFreqBatchState(state);
+        this.refreshContext();
+        this.render();
+        return;
+      }
+
+      // Modo auto-gravação com senha exclusivamente em RAM
+      const pwd = await getFreqRamSecret();
+      if (!pwd) {
+        state.phase = 'paused_secret_expired';
+        state.pendingResult = null;
+        saveFreqBatchState(state);
+        this.refreshContext();
+        this.render();
+        return;
+      }
+
+      res.autoSaved = true;
+      state.pendingResult = res;
+      state.phase = 'awaiting_reload_after_save';
+      saveFreqBatchState(state);
+      this.render();
+
+      const saveRes = await triggerFrequenciaAutoSave(this.doc, pwd, { waitReloadMs: 900 });
+      if (!saveRes.clicked) {
+        res.autoSaved = false;
+        if (saveRes.warning) res.warnings.push(saveRes.warning);
+        state.datesProcessed.push(res);
+        state.pendingResult = null;
+        state.currentIndex += 1;
+        state.phase = 'running';
+        saveFreqBatchState(state);
+        this.render();
+        continue;
+      }
+
+      if (saveRes.unloading) {
+        // Página recarregando via POST JSF do SIGEduc; checkFreqBatchOnLoad() retomará automaticamente!
+        return;
+      }
+
+      // Fallback caso o ambiente/formulário grave sem recarregar a página
+      const feedback = extractSigeducFrequenciaFeedback(this.doc);
+      if (feedback.errors.length > 0) {
+        void clearFreqRamSecret();
+        res.status = 'error';
+        res.autoSaved = false;
+        res.errors.push(...feedback.errors);
+        state.datesProcessed.push(res);
+        state.pendingResult = null;
+        state.phase = 'error';
+        state.finishedAt = new Date().toISOString();
+        state.resultShown = true;
+        state.errorMessage = feedback.errors.join(' | ');
+        saveFreqBatchState(state);
+        this.lastFreqReport = buildFreqReportFromState(state);
+        this.refreshContext();
+        this.render();
+        return;
+      }
+
+      state.datesProcessed.push(res);
+      state.pendingResult = null;
+      state.currentIndex += 1;
+      state.phase = 'running';
+      saveFreqBatchState(state);
+      this.render();
+    }
+
+    // Todas as datas processadas
+    void clearFreqRamSecret();
+    state.phase = 'completed';
+    state.finishedAt = new Date().toISOString();
+    state.resultShown = true;
+    saveFreqBatchState(state);
+    this.lastFreqReport = buildFreqReportFromState(state);
+    this.refreshContext();
+    this.render();
+  }
+
   public getDetection(): ScreenDetection {
     this.detection = detectSigeducScreen(this.doc, window.location.href);
     return this.detection;
@@ -750,9 +1231,17 @@ export class PreenchePanelController {
       this.auditState.resultShown = true;
       saveBatchAuditState(this.auditState);
     }
+    if (this.freqBatchState && !isFreqBatchActivePhase(this.freqBatchState.phase) && !this.freqBatchState.resultShown) {
+      this.freqBatchState.resultShown = true;
+      saveFreqBatchState(this.freqBatchState);
+    }
+    if (!this.freqBatchState || !isFreqBatchActivePhase(this.freqBatchState.phase)) {
+      void clearFreqRamSecret();
+    }
     // Zerar senhas da RAM ao fechar o painel
     this.notasRamPassword = '';
     this.freqRamPassword = '';
+    this.freqResumePassword = '';
     this.render();
   }
 
@@ -1591,25 +2080,9 @@ export class PreenchePanelController {
             <input class="ps-input" id="ps-freq-pwd" type="password" autocomplete="off" value="${escapeHtml(this.freqRamPassword)}" placeholder="Digite sua senha para auto-gravar" />
           </div>
 
-          <div class="ps-progress-wrap ps-hidden" id="ps-freq-prog-wrap">
-            <div class="ps-progress-bar" id="ps-freq-prog-bar"></div>
-          </div>
-          <div class="ps-muted ps-hidden" id="ps-freq-prog-text"></div>
-
-          <div class="ps-banner info ps-hidden" id="ps-freq-step-box">
-            <div id="ps-freq-step-msg"></div>
-            <div class="ps-row" style="margin-top:8px;">
-              <button class="ps-btn ps-btn-success" id="ps-freq-next-step" type="button">Próxima Data</button>
-              <button class="ps-btn ps-btn-danger" id="ps-freq-cancel-step" type="button">Parar Lote</button>
-            </div>
-          </div>
-
           <div class="ps-row">
-            <button class="ps-btn ps-btn-primary ps-btn-block" id="ps-freq-run" type="button" ${this.freqSelectedDates.size === 0 ? 'disabled' : ''}>
+            <button class="ps-btn ps-btn-primary ps-btn-block" id="ps-freq-run" type="button" ${this.freqSelectedDates.size === 0 || (this.freqBatchState && isFreqBatchActivePhase(this.freqBatchState.phase)) ? 'disabled' : ''}>
               Preencher Frequência (${this.freqSelectedDates.size} data(s))
-            </button>
-            <button class="ps-btn ps-btn-danger ps-btn-block ps-hidden" id="ps-freq-cancel" type="button">
-              Cancelar
             </button>
           </div>
         </section>
@@ -1705,12 +2178,84 @@ export class PreenchePanelController {
            ${freqImportInner}
          </section>`;
 
+    let activeBatchHtml = '';
+    const fbs = this.freqBatchState;
+    if (fbs && isFreqBatchActivePhase(fbs.phase)) {
+      const total = Math.max(1, fbs.dateColumns.length);
+      const done = fbs.datesProcessed.length;
+      const pct = Math.min(100, Math.round((done / total) * 100));
+      const curCol = fbs.dateColumns[fbs.currentIndex] ?? '';
+      const curLabel = parseDateHeader(curCol)?.display ?? curCol;
+
+      if (fbs.phase === 'running' || fbs.phase === 'awaiting_reload_after_save') {
+        const subText =
+          fbs.phase === 'awaiting_reload_after_save'
+            ? 'Gravando no SIGEduc e aguardando o recarregamento automático para continuar...'
+            : 'Selecionando data no calendário e preenchendo a lista...';
+        activeBatchHtml = `
+          <section class="ps-card" id="ps-freq-batch-card">
+            <h3 class="ps-card-title">Lote de Frequência em Andamento</h3>
+            <div class="ps-banner info">
+              Processando data <strong>${Math.min(fbs.currentIndex + 1, total)}/${total}</strong>: <strong>${escapeHtml(curLabel)}</strong><br/>
+              ${escapeHtml(subText)}
+            </div>
+            <div class="ps-progress-wrap">
+              <div class="ps-progress-bar" id="ps-freq-batch-prog-bar" style="width:${pct}%"></div>
+            </div>
+            <div class="ps-muted">${done} de ${total} data(s) concluída(s) • senha mantida apenas em memória RAM.</div>
+            <button class="ps-btn ps-btn-danger ps-btn-block" id="ps-freq-batch-cancel" type="button">Cancelar Lote</button>
+          </section>
+        `;
+      } else if (fbs.phase === 'awaiting_manual_save') {
+        const pending = fbs.pendingResult;
+        const nextCol = fbs.dateColumns[fbs.currentIndex + 1] ?? '';
+        const nextLabel = parseDateHeader(nextCol)?.display ?? nextCol;
+        const errBanner = fbs.errorMessage
+          ? `<div class="ps-banner error" style="margin-bottom:8px;"><strong>Aviso do SIGEduc:</strong> ${escapeHtml(fbs.errorMessage)}</div>`
+          : '';
+        activeBatchHtml = `
+          <section class="ps-card" id="ps-freq-step-box">
+            <h3 class="ps-card-title">Modo Assistido — Data ${Math.min(fbs.currentIndex + 1, total)}/${total}</h3>
+            ${errBanner}
+            <div class="ps-banner info" id="ps-freq-step-msg">
+              <strong>${escapeHtml(pending?.dateDisplay ?? curLabel)}</strong> preenchida (${pending?.absentStudentsCount ?? 0} faltas).
+              Confira na página, digite sua senha no SIGEduc e clique em <strong>Gravar Frequências</strong> — após a página recarregar, a extensão continuará automaticamente para <strong>${escapeHtml(nextLabel)}</strong> (ou clique em Próxima Data).
+            </div>
+            <div class="ps-row" style="margin-top:8px;">
+              <button class="ps-btn ps-btn-success" id="ps-freq-next-step" type="button">Próxima Data (${escapeHtml(nextLabel)})</button>
+              <button class="ps-btn ps-btn-danger" id="ps-freq-cancel-step" type="button">Parar Lote</button>
+            </div>
+          </section>
+        `;
+      } else if (fbs.phase === 'paused_secret_expired') {
+        activeBatchHtml = `
+          <section class="ps-card" id="ps-freq-resume-card">
+            <h3 class="ps-card-title">Retomar Lote de Frequência (${done}/${total})</h3>
+            <div class="ps-banner warn">
+              A senha temporária em memória RAM expirou antes da data <strong>${escapeHtml(curLabel)}</strong>.
+              Informe novamente sua senha para continuar da data ${Math.min(fbs.currentIndex + 1, total)}/${total} sem perder o progresso.
+            </div>
+            <div class="ps-field">
+              <label class="ps-label" for="ps-freq-resume-pwd">Senha do SIGEduc (apenas RAM, nunca salva)</label>
+              <input class="ps-input" id="ps-freq-resume-pwd" type="password" autocomplete="off" value="${escapeHtml(this.freqResumePassword)}" placeholder="Digite sua senha para retomar" />
+            </div>
+            <div class="ps-banner error ps-hidden" id="ps-freq-resume-error"></div>
+            <div class="ps-row">
+              <button class="ps-btn ps-btn-primary ps-btn-block" id="ps-freq-resume-btn" type="button">Continuar Lote</button>
+              <button class="ps-btn ps-btn-danger" id="ps-freq-batch-cancel" type="button">Cancelar</button>
+            </div>
+          </section>
+        `;
+      }
+    }
+
     return `
       <div class="ps-banner info">
         <strong>${escapeHtml(scr.turma || 'Turma')}</strong><br/>
         Horário: <strong>${escapeHtml(scr.horarios || '-')}</strong> • Dia aberto: <strong>${escapeHtml(scr.dataAberta ?? 'Nenhum selecionado')}</strong><br/>
         <span class="ps-muted">${scr.alunos.length} estudantes na lista • ${scr.datasDisponiveis.length} datas letivas no calendário</span>
       </div>
+      ${activeBatchHtml}
       ${reportHtml}
       ${freqImportHtml}
       ${mappingHtml}
@@ -2509,16 +3054,84 @@ export class PreenchePanelController {
       this.freqRamPassword = (ev.target as HTMLInputElement).value;
     });
 
+    const cancelActiveFreqBatch = () => {
+      if (this.freqBatchTimer !== null) {
+        window.clearTimeout(this.freqBatchTimer);
+        this.freqBatchTimer = null;
+      }
+      this.freqAbort?.abort();
+      void clearFreqRamSecret();
+      this.freqRamPassword = '';
+      this.freqResumePassword = '';
+      const st = loadFreqBatchState() ?? this.freqBatchState;
+      if (st) {
+        st.phase = 'cancelled';
+        st.pendingResult = null;
+        st.finishedAt = new Date().toISOString();
+        st.resultShown = true;
+        saveFreqBatchState(st);
+        this.freqBatchState = st;
+        this.lastFreqReport = buildFreqReportFromState(st);
+      }
+      this.refreshContext();
+      this.render();
+    };
+
     q<HTMLButtonElement>('ps-freq-next-step')?.addEventListener('click', () => {
-      this.pendingNextDateResolver?.('continue');
-      this.pendingNextDateResolver = null;
-      q('ps-freq-step-box')?.classList.add('ps-hidden');
+      const st = loadFreqBatchState() ?? this.freqBatchState;
+      if (!st || st.phase !== 'awaiting_manual_save') return;
+      if (st.pendingResult) {
+        st.datesProcessed.push(st.pendingResult);
+        st.pendingResult = null;
+      }
+      st.errorMessage = undefined;
+      st.currentIndex += 1;
+      if (st.currentIndex >= st.dateColumns.length) {
+        st.phase = 'completed';
+        st.finishedAt = new Date().toISOString();
+        st.resultShown = true;
+        saveFreqBatchState(st);
+        this.freqBatchState = st;
+        this.lastFreqReport = buildFreqReportFromState(st);
+        this.refreshContext();
+        this.render();
+        return;
+      }
+      st.phase = 'running';
+      saveFreqBatchState(st);
+      this.freqBatchState = st;
+      this.render();
+      void this.stepFreqBatch();
     });
 
-    q<HTMLButtonElement>('ps-freq-cancel-step')?.addEventListener('click', () => {
-      this.pendingNextDateResolver?.('cancel');
-      this.pendingNextDateResolver = null;
-      q('ps-freq-step-box')?.classList.add('ps-hidden');
+    q<HTMLButtonElement>('ps-freq-cancel-step')?.addEventListener('click', cancelActiveFreqBatch);
+    q<HTMLButtonElement>('ps-freq-batch-cancel')?.addEventListener('click', cancelActiveFreqBatch);
+    q<HTMLButtonElement>('ps-freq-cancel')?.addEventListener('click', cancelActiveFreqBatch);
+
+    q<HTMLInputElement>('ps-freq-resume-pwd')?.addEventListener('input', (ev) => {
+      this.freqResumePassword = (ev.target as HTMLInputElement).value;
+    });
+
+    q<HTMLButtonElement>('ps-freq-resume-btn')?.addEventListener('click', async () => {
+      const st = loadFreqBatchState() ?? this.freqBatchState;
+      if (!st || st.phase !== 'paused_secret_expired') return;
+      const pwd = this.freqResumePassword;
+      if (!pwd) {
+        const errBox = q<HTMLDivElement>('ps-freq-resume-error');
+        if (errBox) {
+          errBox.textContent = 'Informe sua senha do SIGEduc para continuar o lote.';
+          errBox.classList.remove('ps-hidden');
+        }
+        return;
+      }
+      await setFreqRamSecret(pwd);
+      this.freqResumePassword = '';
+      st.phase = 'running';
+      st.errorMessage = undefined;
+      saveFreqBatchState(st);
+      this.freqBatchState = st;
+      this.render();
+      void this.stepFreqBatch();
     });
 
     q<HTMLButtonElement>('ps-freq-run')?.addEventListener('click', async () => {
@@ -2529,56 +3142,50 @@ export class PreenchePanelController {
         return;
       }
 
-      this.freqAbort = new AbortController();
-      const runBtn = q<HTMLButtonElement>('ps-freq-run');
-      const cancelBtn = q<HTMLButtonElement>('ps-freq-cancel');
-      const progWrap = q<HTMLDivElement>('ps-freq-prog-wrap');
-      const progBar = q<HTMLDivElement>('ps-freq-prog-bar');
-      const progText = q<HTMLDivElement>('ps-freq-prog-text');
+      const selectedCols = Array.from(this.freqSelectedDates);
+      const compactRows = compactAttendanceRows(
+        this.freqSheet.rows,
+        this.freqNameCol,
+        this.freqMatCol || null,
+        this.freqObsCol || null,
+        selectedCols
+      );
+      const currentScr = this.scraped?.kind === 'lancar_frequencia' ? this.scraped : scrapeLancarFrequencia(this.doc);
 
-      if (runBtn) runBtn.disabled = true;
-      cancelBtn?.classList.remove('ps-hidden');
-      progWrap?.classList.remove('ps-hidden');
-      progText?.classList.remove('ps-hidden');
+      if (this.freqAutoSave && pwd) {
+        await setFreqRamSecret(pwd);
+      } else {
+        await clearFreqRamSecret();
+      }
+      // Zerar senha da instância imediatamente após enviar ao cofre RAM
+      this.freqRamPassword = '';
 
-      const report = await executeMultiDateAttendance({
-        doc: this.doc,
-        sheetRows: this.freqSheet.rows,
+      const state: FreqBatchState = {
+        version: 1,
+        turma: currentScr.turma,
+        componente: currentScr.componente,
+        mode: this.freqAutoSave ? 'auto' : 'assisted',
+        phase: 'running',
+        sheetRows: compactRows,
         nameColumn: this.freqNameCol,
         matriculaColumn: this.freqMatCol || null,
         observationColumn: this.freqObsCol || null,
-        dateColumns: Array.from(this.freqSelectedDates),
+        dateColumns: selectedCols,
         emptyMeansPresent: this.freqEmptyMeansPresent,
-        assistedStepByStep: !this.freqAutoSave,
-        autoSavePassword: pwd,
-        signal: this.freqAbort.signal,
-        onProgress: (done, total, currentDate) => {
-          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-          if (progBar) progBar.style.width = `${pct}%`;
-          if (progText) progText.textContent = `Processado ${done}/${total}: ${currentDate}`;
-        },
-        waitForNextStep: async (completed, nextDateLabel) => {
-          const stepBox = q('ps-freq-step-box');
-          const stepMsg = q('ps-freq-step-msg');
-          if (stepMsg) {
-            stepMsg.innerHTML = `<strong>${escapeHtml(completed.dateDisplay)}</strong> preenchida (${completed.absentStudentsCount} faltas). Confira, digite sua senha no SIGEduc, clique em Gravar Frequências e depois clique em <strong>Próxima Data (${escapeHtml(nextDateLabel)})</strong>.`;
-          }
-          stepBox?.classList.remove('ps-hidden');
-          return new Promise((resolve) => {
-            this.pendingNextDateResolver = resolve;
-          });
-        },
-      });
+        currentIndex: 0,
+        pendingResult: null,
+        datesProcessed: [],
+        startedAt: new Date().toISOString(),
+        startedAtMs: Date.now(),
+        resultShown: false,
+      };
 
-      this.freqRamPassword = '';
-      this.lastFreqReport = report;
-      this.refreshContext();
+      this.lastFreqReport = null;
+      this.freqBatchState = state;
+      this.freqAbort = new AbortController();
+      saveFreqBatchState(state);
       this.render();
-    });
-
-    q<HTMLButtonElement>('ps-freq-cancel')?.addEventListener('click', () => {
-      this.freqAbort?.abort();
-      this.pendingNextDateResolver?.('cancel');
+      void this.stepFreqBatch();
     });
 
     q<HTMLButtonElement>('ps-freq-dl-report')?.addEventListener('click', () => {

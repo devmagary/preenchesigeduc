@@ -54,6 +54,13 @@ function createManifest({ firefox = false, e2e = false, version = readPackageVer
         run_at: 'document_idle',
       },
     ],
+    background: firefox
+      ? {
+          scripts: ['background.js'],
+        }
+      : {
+          service_worker: 'background.js',
+        },
     web_accessible_resources: [
       {
         resources: ['page-bridge.js'],
@@ -155,6 +162,7 @@ async function runBuild() {
   fs.mkdirSync(stageDir, { recursive: true });
 
   await bundleEntry('src/content.ts', 'content.js', 'PreencheSigeducContent');
+  await bundleEntry('src/background.ts', 'background.js', 'PreencheSigeducBackground');
   await bundleEntry('src/page-bridge.ts', 'page-bridge.js', 'PreencheSigeducBridge');
   await bundleEntry('src/popup/popup.ts', 'popup.js', 'PreencheSigeducPopup');
 

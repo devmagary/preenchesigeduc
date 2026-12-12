@@ -2,6 +2,7 @@
   const FLAG = '__preencheSigeducBridgeInstalled';
   if ((window as unknown as Record<string, unknown>)[FLAG]) return;
   (window as unknown as Record<string, unknown>)[FLAG] = true;
+  document.documentElement.dataset.preencheBridgeReady = '1';
 
   const origOpen = XMLHttpRequest.prototype.open;
   const origSend = XMLHttpRequest.prototype.send;
